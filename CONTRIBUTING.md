@@ -27,7 +27,9 @@ pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, do
 ```
 
 `make test` builds the release build and runs `scripts/run_unit_tests.py`, which CI also runs.
-See [test/README.md](test/README.md) for its options.
+Its five ordered stages are `shards`, `context`, `cuda_fault`, `multi_gpu`, and `late_mat`.
+See [test/README.md](test/README.md#c-unit-tests) for per-stage isolation, concurrent jobs,
+GPU skips, hidden fused tests and options.
 
 Test logs are written to `build/release/test/cpp/log/`, one subdirectory per
 test process.
@@ -233,27 +235,42 @@ non-standard setup — the general pattern is the same regardless: rename your l
 
 ## Troubleshooting CI failures
 
-When the C++ unit test job fails or times out, the workflow automatically uploads log artifacts to GitHub Actions. Download them from the **Summary** tab of the failed run.
+The C++ unit test log upload uses `always()`, including after a failure or timeout.
+Download available artifacts from the **Summary** tab of the GitHub Actions run.
+Logs may be absent if no files were produced or the upload did not complete.
 
 ### Available artifacts
 
 | Artifact | Contents | Retained |
 |---|---|---|
-| `unittest-logs-<run_id>` | Sirius log files from the failing test run | 14 days |
-| `tpch-run-<run_id>` | TPC-H benchmark comparison and validation CSV | 14 days |
+| `unittest-logs-cuda<version>-<run_id>` | Per-process console and Sirius engine logs | 14 days |
+| `tpch-run-<run_id>-cuda-<version>` | TPC-H run directory, including comparison and validation CSV | 14 days |
+| `tpcds-run-<run_id>-cuda-<version>` | TPC-DS run directory, including comparison and validation CSV | 14 days |
+
+Both CUDA matrix variants produce separately named artifacts; select the version from
+the failing job. Benchmark uploads use `always()` only when that benchmark step has
+reported a nonempty run directory. Unit test uploads ignore missing log files.
 
 ### How to download
 
 1. Open the failed GitHub Actions run
 2. Scroll to the **Artifacts** section at the bottom of the Summary tab
 3. Click the artifact name to download a zip
-4. The unit test log is at `sirius_<YYYY-MM-DD>.log` inside the zip
+4. For unit tests, open the failing process's directory inside the zip, such as
+   `shard-0/`, `context/`, `cuda_fault/`, `fault_mgpu/`, `multi_gpu/`, `late_mat/` or
+   `late_mat_fused/`. The runner's summary identifies process labels and exit statuses.
 
-### What to look for in `sirius_<date>.log`
+### What to look for in the process logs
 
-- The last test number logged before output stops — this is the test that hung or crashed
-- Any CUDA error messages preceding the hang
-- Stack traces if the binary aborted
+Start with that process's `unittest.log`, which captures stdout and stderr. Look for
+Catch2 failure details and the last `Running: <test name>` line. That progress line is
+a diagnostic lead, not proof of the cause of a hang or crash, and final output may be
+missing. Then inspect sibling `sirius*.log` files for engine diagnostics, including CUDA
+errors, and any captured stack traces. Test progress belongs to the console log, not
+the engine log.
+
+For local reproduction, use the same CUDA environment and runner options; see
+[the test guide](test/README.md#c-unit-tests) for stages and direct Catch2 invocations.
 
 ## Pull requests
 

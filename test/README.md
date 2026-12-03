@@ -17,15 +17,32 @@ pixi run make test UNITTEST_ARGS="-- --abort"                            # optio
 Dynamic scan checks launch `sirius_extension_host`, built alongside `sirius_unittest`.
 This DuckDB-only process loads the wrapper without an embedded Sirius copy.
 
-The script runs three steps:
+The script runs five steps in this default order:
 
 | Step | What runs |
 |---|---|
-| `shards` | Two Catch2 shards per visible GPU in parallel. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]` and hidden tests are excluded. |
+| `shards` | Two Catch2 shards per visible GPU in parallel. Each shard sees one GPU, sets `SIRIUS_TEST_SINGLE_GPU=1` and uses `cpp/integration/integration-shard.yaml`. `[multi_gpu]`, `[public_context]`, `[whole_gpu]` and hidden tests are excluded. |
+| `context` | Non-hidden `[public_context]` lifecycle and `[whole_gpu]` tests run in one process, isolated from other stages. Default contexts reserve most GPU memory; whole-GPU tests take or measure free GPU memory. |
+| `cuda_fault` | The dedicated `sirius_cuda_fault_test` binary runs status-injection tests on Linux only. `cuda_fault` sees one GPU; a separate `fault_mgpu` process runs multi-GPU cases with all GPUs visible when at least two are available. |
 | `multi_gpu` | The `[multi_gpu]` tests with all GPUs visible. Skipped with fewer than two GPUs. |
-| `late_mat` | The `[late_mat]`, `[deferred_query]` and `[native_filter]` tests; late materialization is enabled by default. |
+| `late_mat` | The `[late_mat]`, `[deferred_query]` and `[native_filter]` tests, excluding fused cases, plus a separate `late_mat_fused` process explicitly selecting hidden fused tests. Late materialization and fused materialization are enabled by default and controlled by SQL settings. |
 
-It respects `CUDA_VISIBLE_DEVICES` and shards over the GPUs it lists. Each process writes `unittest.log` and `sirius.log` to its own subdirectory of `build/release/test/cpp/log/`, for example `shard-0/` or `late_mat/`.
+Stages run in order; jobs within a stage can run concurrently, including the two fault
+processes and the two late-materialization processes. A failed stage finishes its submitted
+jobs before the runner stops, so later stages do not run.
+
+The runner respects `CUDA_VISIBLE_DEVICES` and shards over the GPUs it lists. It requires
+at least one GPU; `--require-gpus N` can enforce a higher minimum. Each process writes
+console output to `unittest.log` and engine output to `sirius*.log` in its own subdirectory
+of `<build-dir>/test/cpp/log/` (default `build/release/test/cpp/log/`), for example
+`shard-0/`, `context/`, `cuda_fault/`, `fault_mgpu/`, `multi_gpu/`, `late_mat/` or
+`late_mat_fused/`.
+
+For a failure, start with that process's `unittest.log`: inspect Catch2 failures and the
+last `Running:` line, then read sibling `sirius*.log` files for engine diagnostics. The
+last progress line is a lead, not proof of which test caused a crash or hang; the final
+output may be missing. See [CI troubleshooting](../CONTRIBUTING.md#troubleshooting-ci-failures)
+for CUDA-specific artifact names and download instructions.
 
 Multi-GPU tests of direct peer copies skip when a GPU's memory pool does not grant the other GPUs access, as on some PCIe topologies. On a machine whose GPUs must support those copies, set `SIRIUS_TEST_REQUIRE_POOL_PEER_ACCESS=1` so these tests fail instead of skipping.
 
@@ -40,6 +57,18 @@ To run specific tests, call the test binary directly with a Catch2 tag or test n
 pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
+
+## Python maintenance tests
+
+The orphan-test guard and C++ test runner have CPU-only regression tests using Python's
+standard library. From the repository root, run:
+
+```bash
+python3 -m unittest discover -s test/scripts -p 'test_*.py'
+```
+
+These tests need neither a GPU nor a C++ build. CI also runs them before building C++
+in its existing CUDA matrix environments.
 
 ## Performance benchmarks
 

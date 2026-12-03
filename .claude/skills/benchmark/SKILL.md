@@ -47,6 +47,25 @@ factors, refresh functions, or QphH metrics to scale_bench.
 All commands run from the **project root**. TPC-H scripts live in `test/tpch_performance/`.
 The shared Python runner and scale_bench adapter also live in that directory.
 
+## Python GPU Host Prerequisite
+
+Before preparing data for an in-process Python GPU run, select an already-available
+environment whose DuckDB Python client was built from the exact DuckDB revision
+pinned by this checkout; see the [Python API guide](../../../docs/README.md#python-api).
+This applies to `performance_test.py --engine gpu|both` (including scale_bench)
+and `tpch_power_throughput.py`. Building Sirius and its CLI, or checking a Python
+package version alone, does not establish that the imported Python host matches.
+
+The Python GPU examples using `pixi run python` assume that matching client is
+installed in the selected Pixi environment. Preserve an existing compatible user
+environment and its CUDA variant. If none is available, report the prerequisite;
+building or installing a client requires separate authorization. Do not bypass
+compatibility checks or silently replace a Python workload with a CLI workload.
+CPU-only runs, data-generation clients, and CLI-based runners (including
+`performance_test.py --precmd nsys|gdb`) retain their own requirements; they do not
+load Sirius into the Python host. This prerequisite does not assert that a
+particular packaged client fails.
+
 ## GPU-Compatible Queries
 
 A query is **GPU-compatible** when it meets both criteria:
@@ -59,11 +78,28 @@ described in Workflow S-A; those writes are not a CPU fallback of the SELECT.
 
 ## Identifying GPU Fallback and Errors
 
-When a query cannot run on GPU, Super Sirius produces distinct error messages (see `src/sirius_extension.cpp`):
+Diagnostics depend on whether SQL uses transparent interception or an explicit
+`gpu_execution(...)` call. The SQL setting is `enable_duckdb_fallback` (default
+`true`; scale_bench disables it):
 
-- `"Error in SiriusGeneratePhysicalPlan: <message>"` — plan generation failed; falls back if `ENABLE_DUCKDB_FALLBACK` is true
-- `"Error in SiriusExecuteQuery, fallback to DuckDB"` — plan or execution error with fallback enabled
-- `"SiriusExecuteQuery error: <message>"` — thrown when fallback is disabled
+- Transparent planning (`src/sirius_context.cpp`): `Transparent execution fallback`,
+  including `(runtime unavailable)` and `(unsupported)`, reports a planning fallback.
+  Ordinary planning exceptions with fallback disabled use `GPU plan generation failed:`.
+- Transparent runtime (`src/transparent/physical_sirius_execution.cpp`):
+  `Transparent GPU execution error:` records a GPU error. `Sirius GPU execution failed:`
+  surfaces ordinary errors when fallback is disabled or no retained CPU plan exists.
+  After replay admission, the log says `Transparent execution: GPU execution failed at
+  runtime; falling back to DuckDB CPU ...`.
+- Explicit calls (`src/sirius_extension.cpp`): `SiriusExecuteQuery error:` can be a
+  thrown error **or** a log before admitted CPU replay with fallback enabled.
+- Runtime replay also prints `Error in Sirius GPU execution, fallback to DuckDB`
+  and its reason to stdout (`print_cpu_fallback_banner` in `src/sirius_context.cpp`).
+
+These are diagnostic examples, not exhaustive signatures. Cancellation, an unavailable
+runtime, source-policy restrictions (including S3), side-effecting COPY, missing CPU
+plans, incomplete cleanup, or replay refusal can produce other outcomes. Some unsupported
+planning cases suppress their fallback log. Enabling fallback does not guarantee replay,
+and a prefix or banner alone proves neither successful replay nor complete GPU execution.
 
 Underlying these you'll often see a CUDA / RMM runtime error from the cuDF kernels. These strings are produced by the CUDA runtime, cuDF, RMM, or Thrust and propagate up through the Sirius error wrappers above:
 
@@ -75,29 +111,44 @@ Underlying these you'll often see a CUDA / RMM runtime error from the cuDF kerne
 - `"thrust::system_error"` / `"cudaError"` / `"CUDA error:"` — generic catch-all prefixes
 - `"Assertion `...` failed"` — cuDF/libcudf assertion (often a precondition violation)
 
-These messages land in the post-split per-query Sirius logs at
+For completed in-process runs, inspect the post-split per-query Sirius logs at
 `<benchmark_dir>/sirius/q<N>/sirius.log` for TPC-H and
 `<benchmark_dir>/sirius/<query-name>/sirius.log` for scale_bench. Use `sirius/*/sirius.log`
-rather than a `q*` glob when inspecting named workloads.
+rather than a `q*` glob when inspecting named workloads. Also inspect console output
+and client exceptions. Per-query splitting follows successful dispatch, so an aborted
+run may leave only unsplit `<benchmark_dir>/log_dir/sirius*.log` files and a console
+traceback. An early host/extension LOAD failure need not produce a Sirius log at all.
+External `--precmd nsys|gdb` runs isolate logs under each query's `log_dir/`.
 
 ```bash
-# Queries that fell back to DuckDB CPU
-rg -l "Transparent execution fallback|fallback to DuckDB|falling back to DuckDB" <benchmark_dir>/sirius/q*/sirius.log
+# Fallback indications in completed per-query logs (also works for named workloads)
+rg -n "Transparent execution fallback|fallback to DuckDB|falling back to DuckDB" <benchmark_dir>/sirius/*/sirius.log
 
 # Sirius-level plan / execution errors
-grep -l "Error in SiriusGeneratePhysicalPlan" <benchmark_dir>/sirius/q*/sirius.log
-grep -l "Error in SiriusExecuteQuery"        <benchmark_dir>/sirius/q*/sirius.log
+rg -n "GPU plan generation failed:|Transparent GPU execution error:|Sirius GPU execution failed:|SiriusExecuteQuery error:|Sirius CPU replay refused:" \
+    <benchmark_dir>/sirius/*/sirius.log
 
 # CUDA / RMM runtime errors (catches the common categories in one pass)
-grep -lE "illegal memory access|out of memory|rmm::bad_alloc|RMM failure|misaligned address|unspecified launch failure|invalid device pointer|thrust::system_error|cudaError|CUDA error:|Assertion .* failed" \
-    <benchmark_dir>/sirius/q*/sirius.log
+rg -n "illegal memory access|out of memory|rmm::bad_alloc|RMM failure|misaligned address|unspecified launch failure|invalid device pointer|thrust::system_error|cudaError|CUDA error:|Assertion .* failed" \
+    <benchmark_dir>/sirius/*/sirius.log
+
+# After an abort, search the unsplit logs and retain the console traceback/banner
+rg -n -i "fallback|falling back|error|failed|refused|cuda|rmm" <benchmark_dir>/log_dir/sirius*.log
 ```
 
-A query that **falls back internally** (Sirius fallback enabled — the default) still returns rows to the Python client, so `csv/runtimes.csv` is complete and `<engine>/q<N>/result.txt` is populated; the fallback only shows up in the per-query Sirius log. A query that **errors outright** (fallback disabled, or a non-recoverable CUDA error like illegal memory access) raises a Python exception in `con.execute(...).fetchall()` and aborts the run — `csv/runtimes.csv` is truncated at the failing iteration and the per-query Sirius log captures the underlying error.
+A query whose CPU fallback **succeeds** can return rows and record timings/results,
+so populated output files do not prove GPU execution. An unhandled query or setup
+exception aborts the in-process run: `csv/runtimes.csv` may be partial and per-query
+logs may not have been split. Preserve the console/client error and any combined
+logs; neither an enabled fallback setting nor a populated result guarantees that
+the entire run completed.
 
 **Note on illegal memory access**: once CUDA hits `cudaErrorIllegalAddress`, the device context is poisoned and **every subsequent kernel launch fails** with the same error until the process exits. If you see "illegal memory access" repeating across queries, look at the **first** occurrence — the rest are downstream noise.
 
 ## Workflow S-A: scale_bench
+
+For GPU runs, satisfy the [Python GPU host prerequisite](#python-gpu-host-prerequisite)
+before input preparation.
 
 Use the existing runner with `--benchmark scale_bench`. Do not create a separate
 runner, map the queries to TPC-H numbers, or pass `--scale-factor`.
@@ -166,6 +217,9 @@ Scripts are in `test/tpch_performance/`.
 
 ## Workflow H-A: Generate TPC-H Data
 
+For a planned Python GPU benchmark, select the matching environment under the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite) before generating data.
+
 **Dataset generation:** Check the supplied path and plausible shared locations, including the
 main checkout's `test_datasets/`, before concluding data is missing. A missing path alone does not
 mean a dataset must be generated. Generation can consume substantial time and disk, especially at
@@ -188,6 +242,9 @@ pixi run bash generate_tpch_data.sh <scale_factor> --format parquet|duckdb [--cl
 `performance_test.py` consumes either source: pass the parquet **directory** with `--data-source parquet` (default) or the `.duckdb` **file** with `--data-source duckdb`.
 
 ## Workflow H-B: Python Performance Test (regular per-query runner)
+
+For in-process GPU runs, first satisfy the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite).
 
 `performance_test.py` runs the 22 TPC-H queries against a parquet **or** duckdb dataset (`--data-source`) for either or both engines, writes per-query timings/results/logs into a structured benchmark directory, and supports pinning tables into the Sirius cache.
 
@@ -261,6 +318,9 @@ A timestamped benchmark dir `<output>/tpch_<ts>_<profile>_<engine>_iter<N>[_<NAM
 
 ## Workflow H-C: `tpch_power_throughput.py`
 
+Satisfy the [Python GPU host prerequisite](#python-gpu-host-prerequisite) before
+preparing the base dataset, refresh sets, or query streams.
+
 The official run adds the TPC-H refresh functions (RF1 insert, RF2 delete) to the query workload
 and reports the spec composite metrics. Use it whenever the user asks for a power run, throughput
 run, QphH, refresh functions, or a "TPC-H official"/"spec" benchmark.
@@ -328,6 +388,9 @@ a validation mismatch or an unexpected row-count after a refresh — treat it as
 
 # Before Running the Regular Benchmark (`performance_test.py`)
 
+For in-process GPU execution, select the matching Python environment described in
+the [Python GPU host prerequisite](#python-gpu-host-prerequisite) before data preparation.
+
 Use parameters supplied by the user and applicable runner defaults. Select the benchmark
 family first; Workflow S-A supplies scale_bench-specific constraints. For TPC-H, check that
 the dataset path, format, and scale factor match; the scale factor controls Q11's threshold. For GPU runs, use the
@@ -350,6 +413,9 @@ file alone does not establish GPU execution.
 ---
 
 # Before Running the Official Run (`tpch_power_throughput.py`)
+
+Select the matching Python environment described in the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite) before data preparation.
 
 For an explicit official/spec run, use `--vary-predicates` with qgen-generated query streams;
 the runner's fixed-predicate default is not spec-compliant. If streams are missing, resolve
