@@ -124,15 +124,13 @@ when using natively on a system, or via the remote development workflow. To supp
 ### First time setup
 
 - Run `pixi run clion-env`. This will generate/update the `sirius_pixi_env_for_clion.sh`.
-- Choose correct `CMakeLists.txt`:
-    - Open the sirius directory in CLion. CLion will ask how load the project, as a `Makefile` project or a `CMake`
-      project, choose `CMake`.
-    - Choosing `CMake` project will fail with configure errors, because as detailed earlier, the actual CMake source of
-      the project is the `duckdb` submodule dir, but CLion assumes the root `CMakeLists.txt` to be the source.
-    - To fix, go to `Tools > CMake > Unload CMake Project`, then open any cpp file in the sirius src dir, a banner will
-      showup: `This file does not belong to any project target` with a `Fix` button to the right.
-    - Click `Fix` and select `Choose CMakeLists.txt`, and navigate to the `duckdb` subdir and choose its
-      `CMakeLists.txt`.
+- Open the Sirius repository root as a CMake project, using the root
+  [`CMakeLists.txt`](../CMakeLists.txt). It owns the Sirius library and C++ test targets.
+  Keep this project loaded for engine development and use the root
+  [`CMakePresets.json`](../CMakePresets.json), which includes
+  [`cmake/CMakePresets.json`](../cmake/CMakePresets.json).
+  The `sirius-duckdb/` wrapper and upstream `duckdb/` submodule are separate projects
+  for work on those components; switching to them is not part of normal engine setup.
 - Add sirius-specific toolchain:
     - Open settings, under `Build, Execution, Deployment > Toolchains` click the `+` button to add a new toolchain. Name
       it something like `Sirius` for easy differentiation.
@@ -141,11 +139,13 @@ when using natively on a system, or via the remote development workflow. To supp
     - Verify the toolchain has properly inherited the pixi env. Open settings, under
       `Build, Execution, Deployment > Toolchains > Sirius`, the `C Compiler` and `C++ Compiler` should have detected
       the pixi env compilers which can be verified by hovering over the `Detected ...` box.
-    - Goto `Build, Execution, Deployment > CMake`, this should have a set to presets already loaded. Duplicate and
-      enable the ones you need and make them use the `Sirius` toolchain that has the pixi compilers. We need to
-      duplicate the preset profiles to make the use our custom toolchain, as they use the `Default` toolchain by
-      default.
-- Click `Apply` to save the changes. CLion should now properly configure the project, allowing you to build and debug.
+    - Go to `Build, Execution, Deployment > CMake` and select the root project's preset profiles,
+      such as `release`, `debug` or `clang-debug`. If the imported profile uses the `Default` toolchain,
+      duplicate it to select the `Sirius` toolchain. Keep existing custom or remote toolchains,
+      profile settings and build directories that your environment needs.
+- Apply the changes and reload the root CMake project. Configuration still requires the build
+  prerequisites and initialized submodules described above; choosing the root project alone
+  does not guarantee a successful configure. Menu labels and preset controls vary by CLion version.
 
 ### Alternate setup using CLion
 
