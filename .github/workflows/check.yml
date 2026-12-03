@@ -341,12 +341,12 @@ jobs:
 
   check:
     runs-on: ubuntu-slim
-    needs: [lint, build]
+    needs: [lint, build, rust]
     if: always()
     steps:
       - name: All checks ok
-        if: ${{ needs.lint.result == 'success' && needs.build.result == 'success' }}
+        if: ${{ needs.lint.result == 'success' && needs.build.result == 'success' && needs.rust.result == 'success' }}
         run: exit 0
       - name: Some checks failed
-        if: ${{ !(needs.lint.result == 'success' && needs.build.result == 'success') }}
+        if: ${{ !(needs.lint.result == 'success' && needs.build.result == 'success' && needs.rust.result == 'success') }}
         run: exit 1
