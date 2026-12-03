@@ -2,7 +2,29 @@
 
 This directory contains benchmarking, profiling, and performance testing tools for comparing DuckDB (CPU) vs Sirius (GPU) on TPC-H queries at various scale factors.
 
+## Python GPU host prerequisite
+
+Before preparing data for an in-process Python GPU benchmark, select an
+already-available environment whose DuckDB Python client was built from the exact
+DuckDB revision pinned by this checkout. See the canonical
+[Python API guide](../../docs/README.md#python-api). This requirement applies to
+`performance_test.py --engine gpu|both` (including scale_bench) and
+`tpch_power_throughput.py`. A built Sirius extension/CLI and a matching Python
+package version number alone do not establish Python-host compatibility.
+
+Python GPU examples below use `pixi run python` only when that matching client is
+installed in the selected Pixi environment. Keep an existing compatible environment
+and its CUDA variant; preparing a new client is separate work requiring authorization.
+Do not bypass compatibility checks or silently substitute a CLI run for a Python
+workload. This does not establish that any particular packaged client fails.
+CPU-only benchmarks and data-generation clients retain their own requirements.
+CLI-based scripts and `performance_test.py --precmd nsys|gdb` use the built DuckDB
+host instead of loading Sirius into Python.
+
 ## scale_bench
+
+For GPU execution, satisfy the [Python GPU host prerequisite](#python-gpu-host-prerequisite)
+before preparing inputs.
 
 The primary Python runner also supports `--benchmark scale_bench`. Omitting
 `--benchmark` keeps the existing TPC-H behavior. TPC-DS retains its separate
@@ -126,12 +148,18 @@ For iterative workloads that JSON profile describes the final result SELECT;
 
 ## Prerequisites
 
+- For in-process Python GPU runs, select the matching host described in the
+  [Python GPU host prerequisite](#python-gpu-host-prerequisite) before data preparation.
 - Sirius must be built: `pixi run make -j12` (from project root)
 - Binary: `sirius-duckdb/build/release/duckdb` with Sirius extension at `sirius-duckdb/build/release/extension/sirius/sirius.duckdb_extension`
 - Sirius config: `test/cpp/integration/integration.yaml` (set `SIRIUS_CONFIG_FILE` env var)
 - Parquet data must exist in `test_datasets/tpch_parquet_sf<N>/` (`performance_test.py` exits if missing; legacy shell runners may generate it)
 
 ## Generating Test Data
+
+If preparing for a Python GPU benchmark, first select the environment required by
+the [Python GPU host prerequisite](#python-gpu-host-prerequisite). Reuse an existing
+dataset when available; generate missing data only when that work is authorized.
 
 ### Using generate_tpch_data.sh (recommended)
 
@@ -249,6 +277,9 @@ pixi run python generate_test_data_tpchgen-rs.py <SF> <partitions> <format>
 All commands run from the **project root** directory.
 
 ### TPC-H benchmark with performance_test.py (primary runner)
+
+For in-process GPU execution, first satisfy the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite).
 
 `performance_test.py` is the canonical TPC-H runner shared by the `benchmark` and `profile-analyzer` skills. Pass `--scale-factor` explicitly so Q11's `FRACTION` parameter is rendered as `0.0001 / SF`; omitting it temporarily defaults to SF1 with a warning for compatibility. With `--data-source parquet` (default) it registers TPC-H tables as parquet views over a single in-memory DuckDB connection per engine; with `--data-source duckdb` it opens a `.duckdb` file directly (read-only) and queries its native tables (GPU-native `seq_scan`). Either way it runs each query for N iterations and produces a structured per-query benchmark directory, and pinning works for both sources.
 
@@ -532,6 +563,9 @@ The shell runners (`benchmark_and_validate.sh`, `run_tpch_parquet.sh`, `run_tpch
 
 ## Power & Throughput Run (TPC-H refresh functions)
 
+Satisfy the [Python GPU host prerequisite](#python-gpu-host-prerequisite) before
+preparing the base dataset, refresh sets, or query streams.
+
 `tpch_power_throughput.py` runs the TPC-H power and throughput tests, modeled on
 [duckdb-tpch-power-test](https://github.com/duckdb/duckdb-tpch-power-test). It adds the RF1
 (insert) and RF2 (delete) refresh functions to the query workload:
@@ -756,6 +790,9 @@ loader's job regardless of version.
 
 ### Usage
 
+The following Python runs require the environment selected under the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite).
+
 ```bash
 # One-time per SF: generate refresh sets with classic dbgen -U (needs >= streams+1 sets)
 ./test/tpch_performance/generate_tpch_refresh.sh 1 5     # -> test_datasets/tpch_refresh_sf1/
@@ -806,6 +843,9 @@ skips the ~15 min copy at SF1000; the file is mutated and deleted unless `--keep
 `--query-timeout <s>`, `--keep-scratch-db`, `--output`.
 
 For the full repro-parity stack in one command (recommended for SF1000 scoring):
+
+This wrapper also runs the Python power/throughput runner; use the environment
+selected under the [Python GPU host prerequisite](#python-gpu-host-prerequisite).
 
 ```bash
 # Power + throughput + QphH with the bench/sf1000-repro performance stack
@@ -944,6 +984,9 @@ The Sirius config file (`test/cpp/integration/integration.yaml`) controls:
 - Large tables are split into multiple numbered files when exceeding the max file size limit
 
 ## Exporting benchmark results to Parquet
+
+For in-process Python GPU exports, first satisfy the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite).
 
 Add `--result-format parquet --parquet-compression snappy` to the Python runner or
 TPC-H shell runners/wrapper. This measures query execution plus export using

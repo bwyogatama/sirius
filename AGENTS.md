@@ -54,8 +54,11 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"  # by Catch2 tag/
 `[multi_gpu]` and late-materialization tests. Arguments after `--` go to every Catch2 process.
 Logs go to `build/release/test/cpp/log/<process>/`.
 
-**Python API**: the default Pixi environment includes DuckDB's Python package. Load the built
-Sirius extension from Python as shown in [docs/README.md](docs/README.md#python-api).
+**Python API**: loading Sirius from Python requires a DuckDB package built from the exact
+revision pinned in this repository. The default Pixi package is intended for fixtures and data
+generation; its version alone does not establish compatibility. Select an available matching
+environment before preparing data for Python GPU benchmarks or power runs, following the canonical
+[Python API prerequisite](docs/README.md#python-api).
 
 **Worktrees**: after creating a worktree, run the submodule initialization command in
 the [source quick start](docs/README.md#quick-start).
