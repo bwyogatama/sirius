@@ -39,12 +39,15 @@ sirius-duckdb: release
 	$(MAKE) -C sirius-duckdb sirius-release SIRIUS_DUCKDB_LINKAGE=shared \
 		BUILD_DIR="$(abspath $(WRAPPER_BUILD_DIR))" \
 		SIRIUS_INSTALL_DIR="$(abspath $(BUILD_DIR))/release/install" \
-		EXT_FLAGS="$(EXT_FLAGS) -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache"
+		EXT_FLAGS="$(SIRIUS_WRAPPER_CMAKE_FLAGS) $(EXT_FLAGS)"
 
 # Development tooling from the Pixi environment; set SIRIUS_CMAKE_FLAGS= without it.
 SIRIUS_CMAKE_FLAGS ?= -DCMAKE_C_COMPILER_LAUNCHER=sccache \
 	-DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
 	-DCMAKE_LINKER_TYPE=MOLD
+# Share only C/C++ launcher defaults; engine-only options do not belong in DuckDB.
+# Explicit EXT_FLAGS come last so a caller can override the wrapper defaults.
+SIRIUS_WRAPPER_CMAKE_FLAGS ?= $(filter -DCMAKE_C_COMPILER_LAUNCHER=% -DCMAKE_CXX_COMPILER_LAUNCHER=%,$(SIRIUS_CMAKE_FLAGS))
 
 $(BUILD_DIR)/%/build.ninja: $(CMAKE_INPUTS)
 	$(CMAKE) --preset $* -B "$(BUILD_DIR)/$*" -DSIRIUS_DUCKDB_SOURCE_DIR="$(abspath $(DUCKDB_DIR))" $(SIRIUS_CMAKE_FLAGS)
