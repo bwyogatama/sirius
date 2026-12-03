@@ -59,11 +59,28 @@ described in Workflow S-A; those writes are not a CPU fallback of the SELECT.
 
 ## Identifying GPU Fallback and Errors
 
-When a query cannot run on GPU, Super Sirius produces distinct error messages (see `src/sirius_extension.cpp`):
+Diagnostics depend on whether SQL uses transparent interception or an explicit
+`gpu_execution(...)` call. The SQL setting is `enable_duckdb_fallback` (default
+`true`; scale_bench disables it):
 
-- `"Error in SiriusGeneratePhysicalPlan: <message>"` — plan generation failed; falls back if `ENABLE_DUCKDB_FALLBACK` is true
-- `"Error in SiriusExecuteQuery, fallback to DuckDB"` — plan or execution error with fallback enabled
-- `"SiriusExecuteQuery error: <message>"` — thrown when fallback is disabled
+- Transparent planning (`src/sirius_context.cpp`): `Transparent execution fallback`,
+  including `(runtime unavailable)` and `(unsupported)`, reports a planning fallback.
+  Ordinary planning exceptions with fallback disabled use `GPU plan generation failed:`.
+- Transparent runtime (`src/transparent/physical_sirius_execution.cpp`):
+  `Transparent GPU execution error:` records a GPU error. `Sirius GPU execution failed:`
+  surfaces ordinary errors when fallback is disabled or no retained CPU plan exists.
+  After replay admission, the log says `Transparent execution: GPU execution failed at
+  runtime; falling back to DuckDB CPU ...`.
+- Explicit calls (`src/sirius_extension.cpp`): `SiriusExecuteQuery error:` can be a
+  thrown error **or** a log before admitted CPU replay with fallback enabled.
+- Runtime replay also prints `Error in Sirius GPU execution, fallback to DuckDB`
+  and its reason to stdout (`print_cpu_fallback_banner` in `src/sirius_context.cpp`).
+
+These are diagnostic examples, not exhaustive signatures. Cancellation, an unavailable
+runtime, source-policy restrictions (including S3), side-effecting COPY, missing CPU
+plans, incomplete cleanup, or replay refusal can produce other outcomes. Some unsupported
+planning cases suppress their fallback log. Enabling fallback does not guarantee replay,
+and a prefix or banner alone proves neither successful replay nor complete GPU execution.
 
 Underlying these you'll often see a CUDA / RMM runtime error from the cuDF kernels. These strings are produced by the CUDA runtime, cuDF, RMM, or Thrust and propagate up through the Sirius error wrappers above:
 
@@ -75,25 +92,37 @@ Underlying these you'll often see a CUDA / RMM runtime error from the cuDF kerne
 - `"thrust::system_error"` / `"cudaError"` / `"CUDA error:"` — generic catch-all prefixes
 - `"Assertion `...` failed"` — cuDF/libcudf assertion (often a precondition violation)
 
-These messages land in the post-split per-query Sirius logs at
+For completed in-process runs, inspect the post-split per-query Sirius logs at
 `<benchmark_dir>/sirius/q<N>/sirius.log` for TPC-H and
 `<benchmark_dir>/sirius/<query-name>/sirius.log` for scale_bench. Use `sirius/*/sirius.log`
-rather than a `q*` glob when inspecting named workloads.
+rather than a `q*` glob when inspecting named workloads. Also inspect console output
+and client exceptions. Per-query splitting follows successful dispatch, so an aborted
+run may leave only unsplit `<benchmark_dir>/log_dir/sirius*.log` files and a console
+traceback. An early host/extension LOAD failure need not produce a Sirius log at all.
+External `--precmd nsys|gdb` runs isolate logs under each query's `log_dir/`.
 
 ```bash
-# Queries that fell back to DuckDB CPU
-rg -l "Transparent execution fallback|fallback to DuckDB|falling back to DuckDB" <benchmark_dir>/sirius/q*/sirius.log
+# Fallback indications in completed per-query logs (also works for named workloads)
+rg -n "Transparent execution fallback|fallback to DuckDB|falling back to DuckDB" <benchmark_dir>/sirius/*/sirius.log
 
 # Sirius-level plan / execution errors
-grep -l "Error in SiriusGeneratePhysicalPlan" <benchmark_dir>/sirius/q*/sirius.log
-grep -l "Error in SiriusExecuteQuery"        <benchmark_dir>/sirius/q*/sirius.log
+rg -n "GPU plan generation failed:|Transparent GPU execution error:|Sirius GPU execution failed:|SiriusExecuteQuery error:|Sirius CPU replay refused:" \
+    <benchmark_dir>/sirius/*/sirius.log
 
 # CUDA / RMM runtime errors (catches the common categories in one pass)
-grep -lE "illegal memory access|out of memory|rmm::bad_alloc|RMM failure|misaligned address|unspecified launch failure|invalid device pointer|thrust::system_error|cudaError|CUDA error:|Assertion .* failed" \
-    <benchmark_dir>/sirius/q*/sirius.log
+rg -n "illegal memory access|out of memory|rmm::bad_alloc|RMM failure|misaligned address|unspecified launch failure|invalid device pointer|thrust::system_error|cudaError|CUDA error:|Assertion .* failed" \
+    <benchmark_dir>/sirius/*/sirius.log
+
+# After an abort, search the unsplit logs and retain the console traceback/banner
+rg -n -i "fallback|falling back|error|failed|refused|cuda|rmm" <benchmark_dir>/log_dir/sirius*.log
 ```
 
-A query that **falls back internally** (Sirius fallback enabled — the default) still returns rows to the Python client, so `csv/runtimes.csv` is complete and `<engine>/q<N>/result.txt` is populated; the fallback only shows up in the per-query Sirius log. A query that **errors outright** (fallback disabled, or a non-recoverable CUDA error like illegal memory access) raises a Python exception in `con.execute(...).fetchall()` and aborts the run — `csv/runtimes.csv` is truncated at the failing iteration and the per-query Sirius log captures the underlying error.
+A query whose CPU fallback **succeeds** can return rows and record timings/results,
+so populated output files do not prove GPU execution. An unhandled query or setup
+exception aborts the in-process run: `csv/runtimes.csv` may be partial and per-query
+logs may not have been split. Preserve the console/client error and any combined
+logs; neither an enabled fallback setting nor a populated result guarantees that
+the entire run completed.
 
 **Note on illegal memory access**: once CUDA hits `cudaErrorIllegalAddress`, the device context is poisoned and **every subsequent kernel launch fails** with the same error until the process exits. If you see "illegal memory access" repeating across queries, look at the **first** occurrence — the rest are downstream noise.
 
