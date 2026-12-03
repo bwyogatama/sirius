@@ -32,16 +32,27 @@ Point CMake at their installation prefixes with `CMAKE_PREFIX_PATH`.
 Tools:
 
 - CMake 3.30.4 or newer, Ninja, and `pkg-config`
+- Git and Meson for downloading, patching and building the native NIXL SDK
 - CUDA toolkit with `nvcc`, and a C++20 host compiler it supports
 - Rust toolchain (`cargo`, `rustc`) and libclang for the telemetry bridge;
   set `LIBCLANG_PATH` if libclang is not on CMake's or the system's search path
 - `xxhsum` (xxHash 0.8) to fingerprint embedded JIT headers
 
 CMake packages: `cudf`, `rmm`, `raft`, `cuvs`, `nvcomp`, `spdlog`,
-`yaml-cpp`, `roaring`, and `absl`, plus `OpenSSL`, `ZLIB`, and `CUDAToolkit`.
-`pkg-config` modules: `liburing`, plus `libcurl` when
+`yaml-cpp`, `roaring`, `absl`, and `utf8proc`, plus `OpenSSL`, `ZLIB`, and `CUDAToolkit`.
+`pkg-config` modules: `liburing` and `ucx >= 1.21.0`, plus `libcurl` when
 `SIRIUS_BUILD_TESTS` is on (the S3 test fixture uploads with it). Use the RAPIDS
 versions pinned in `pixi.toml`.
+
+The non-vcpkg build always builds the pinned native NIXL SDK with its UCX
+backend, even with tests disabled. CMake downloads a checksum-verified source
+archive and applies the repository's patches using Git. Meson builds it with
+`--wrap-mode nofallback`, so its system dependencies must already be installed;
+the patched build requires the `tomlplusplus` package and uses its header-only
+API. See the [native and static NIXL packaging notes](../sirius-duckdb/vcpkg_ports/nixl/README.md)
+for the distinct native and vcpkg UCX contracts. Use the dependency versions in
+`pixi.toml` and the pinned NIXL Meson sources when provisioning the remaining
+system dependencies.
 
 The `duckdb`, `substrait`, and `cucascade` submodules are built from source.
 `cuco` and Corrosion are used from installed CMake packages when found and are
