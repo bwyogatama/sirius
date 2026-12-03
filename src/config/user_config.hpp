@@ -71,7 +71,8 @@ struct user_config : block_base<user_config> {
 /// Read a configuration document already parsed into a node tree.
 [[nodiscard]] user_config read_user_config(const node& document);
 
-/// The configuration of an empty file: every option at its fallback.
+/// Default configuration input, equivalent to `sirius: {}`: every option at its fallback.
+/// An empty YAML file is invalid; hardware-derived settings are resolved separately.
 [[nodiscard]] user_config default_user_config();
 
 /// The YAML text read_user_config reads back to @p config: the user's values, plus what @p options

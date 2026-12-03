@@ -49,6 +49,18 @@ Sirius searches for a config file in this order:
 If no config file is found, Sirius uses built-in capacity budgets of 95% of GPU memory and 90% of each backing NUMA node's RAM for pinned host memory.
 Initial host pools target 10% of that node's RAM, capped by the host budget and rounded down to whole pools.
 
+The smallest valid configuration file uses an empty mapping:
+
+```yaml
+sirius: {}
+```
+
+This selects default input values, which are resolved against the machine during startup.
+An existing empty or comment-only file, or a null root such as `sirius:`, is invalid.
+Unreadable or invalid files raise errors instead of selecting defaults. An explicit
+`SIRIUS_CONFIG_FILE` path that does not exist also raises an error; no-file defaults apply
+when the search finds no file and no explicit path was supplied.
+
 ### Effective configuration (`SIRIUS_WRITE_EFFECTIVE_CONFIG`)
 
 When asked, Sirius writes the configuration it runs with when it starts. Set
@@ -163,11 +175,41 @@ second YAML document in the file. A key present with a null value counts as abse
 
 ### Loading (C++ API)
 
-```cpp
-sirius_config config;
-config.load_from_file("/path/to/config.yaml");  // Optional
+Normal context startup accepts unresolved configuration intent. Given an existing
+`SiriusContext` named `context` and an optional file path `config_path`:
 
-// Or explicitly: read what the user wrote, then resolve it against a machine.
+```cpp
+auto input = sirius::parsed_sirius_config{};  // No-file default input.
+if (config_path) {
+  input = sirius::parsed_sirius_config::from_file(*config_path);
+}
+context.initialize(input);
+```
+
+For typed default input, `context.initialize(sirius::config::default_user_config())`
+is another way to start the context. Initialization sets up telemetry before discovering
+hardware and resolving either form of input.
+
+Internal consumers that need a resolved `sirius_config` without starting a context must
+resolve both the file and no-file branches explicitly:
+
+```cpp
+sirius::sirius_config config;
+if (config_path) {
+  config.load_from_file(*config_path);  // Reads and resolves against discovered hardware.
+} else {
+  config.apply_defaults();             // Resolves defaults against discovered hardware.
+}
+```
+
+A default-constructed `sirius_config` has no resolved topology or memory spaces.
+`apply_defaults()` replaces its settings, so apply programmatic overrides afterwards.
+These helpers are for internal consumers; ordinary context startup uses the intent-based
+path above. Hardware discovery or resolution can fail in either path.
+
+To resolve YAML text against an already supplied topology:
+
+```cpp
 auto user     = sirius::config::read_user_config(yaml_text);
 auto resolved = sirius::create_sirius_config(user, topology);
 ```
