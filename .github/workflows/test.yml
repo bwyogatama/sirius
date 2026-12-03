@@ -73,6 +73,11 @@ jobs:
           pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
             -s test/tpch_performance -p 'test_performance_test_s3.py'
 
+      - name: Test orphan-test detection without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/scripts -p 'test_check_orphan_tests.py'
+
       - name: Test Simpatico cache identity without a GPU
         run: |
           pixi run -e ${{ matrix.cuda.pixi-environment }} cmake \
