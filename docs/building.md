@@ -20,8 +20,21 @@ pixi run cmake --build --preset release --target sirius_library sirius_unittest
 ```
 
 The presets and the root CMake project do not depend on Pixi. The Makefile adds
-the Pixi environment's sccache and mold through `SIRIUS_CMAKE_FLAGS`; set
-`SIRIUS_CMAKE_FLAGS=` to use the Makefile without them.
+the Pixi environment's sccache and mold through `SIRIUS_CMAKE_FLAGS`. The wrapper
+inherits only its C/C++ compiler-launcher options; `SIRIUS_WRAPPER_CMAKE_FLAGS`
+can override those defaults, and explicit `EXT_FLAGS` take precedence.
+
+Set `SIRIUS_CMAKE_FLAGS=` to configure both projects without these development
+tools in fresh build directories. For example, choose an unused build root:
+
+```bash
+make SIRIUS_CMAKE_FLAGS= BUILD_DIR=build-without-tooling
+```
+
+This also puts the wrapper under `build-without-tooling/wrapper`. Existing CMake
+caches retain previously configured launcher/linker values: omitting flags does
+not clear them. Use new build directories when opting out; do not delete an
+existing build to follow this example. Explicit wrapper overrides still apply.
 
 ## Building without Pixi
 
