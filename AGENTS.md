@@ -50,9 +50,14 @@ Running tests directly (non-obvious invocations):
 pixi run build/release/test/cpp/sirius_unittest "[path_utils]"  # by Catch2 tag/test name
 ```
 
-`scripts/run_unit_tests.py` runs the unit tests in parallel shards (2 per GPU), then the
-`[multi_gpu]` and late-materialization tests. Arguments after `--` go to every Catch2 process.
-Logs go to `build/release/test/cpp/log/<process>/`.
+`scripts/run_unit_tests.py` runs five ordered stages: `shards` (2 per GPU), `context`
+(`[public_context]` and `[whole_gpu]`), `cuda_fault` (Linux only), `multi_gpu`, and
+`late_mat` (including a separate hidden fused process). Jobs within a stage can run concurrently;
+a failed stage finishes its submitted jobs before stopping later stages. See
+[test/README.md](test/README.md#c-unit-tests) for isolation, GPU skips and options.
+Arguments after `--` go to every Catch2 process. For failures, start with
+`build/release/test/cpp/log/<process>/unittest.log`, then sibling `sirius*.log` files;
+[CI troubleshooting](CONTRIBUTING.md#troubleshooting-ci-failures) explains artifact download.
 
 **Python API**: the default Pixi environment includes DuckDB's Python package. Load the built
 Sirius extension from Python as shown in [docs/README.md](docs/README.md#python-api).
