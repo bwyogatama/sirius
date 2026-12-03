@@ -1195,14 +1195,20 @@ per-pool extras.
 | `task_creator` | `executor.task_creator` | 4 (fixed) | `task_creator` | Task creation from scheduling requests |
 | `gpu_pipeline_executor` | `executor.pipeline` | clamp(floor(3T/(8G)), 4, 8) per GPU | `gpu_pipeline` | GPU pipeline task execution |
 | `downgrade_executor` | `executor.downgrade` | clamp(floor(T/(8G)), 1, 4) per executor | `downgrade` | Data tier migration (GPU→Host) |
-| `scan_manager` | `executor.scan_manager` | 18 (fixed) | `scan_manager` | Scan metadata production (IO reactors are separate) |
+| `scan_manager` | `executor.scan_manager` | max(18, eligible NUMA domains) | `scan_manager` | Scan metadata production (IO reactors are separate) |
 
 Here T is the logical CPU hardware-thread count and G is the number of configured GPU memory
 spaces, before any per-query GPU limit. Unknown CPU counts and zero configured GPUs use one.
 Each expression is rounded down once and clamped independently. Pipeline and downgrade split
 T/(2G) as 75% and 25% before applying their limits. HOST downgrade executors inherit the same
 downgrade setting. These independently capped pools do not form a total CPU-thread budget.
-Task creator and scan manager stay fixed at 4 and 18 threads, independent of T and G.
+Task creator defaults to a fixed 4 threads, independent of T and G. When scan-manager
+`num_threads` is omitted or null, its initial default is 18; before constructing the pool,
+initialization raises it if needed to cover every eligible NUMA domain. Eligibility reflects
+configured GPUs and CPU restrictions, rather than the machine's total physical NUMA-node
+count. Explicit YAML counts and nondefault direct C++ overrides stay fixed and are rejected
+if they cannot cover all eligible domains. See
+[Metadata worker NUMA placement](#metadata-worker-numa-placement-and-asynchronous-parquet-preparation).
 
 uring reactors default to 2 below 32 CPU hardware threads and 4 otherwise. REST reactors default
 to clamp(floor(T/6), 8, 16) without kernel TLS (kTLS) and clamp(floor(T/6), 4, 16) with it. When
@@ -1219,6 +1225,7 @@ readahead budgets and reserving reactor CPUs.
 | 96 | 4 | 8 | 4 | 3 | 18 | 16 | 4 |
 | 192 | 8 | 8 | 4 | 3 | 18 | 16 | 4 |
 
+These examples assume automatic scan-manager sizing and at most 18 eligible NUMA domains.
 The REST column is without kTLS. With kTLS loaded it is 4, 5, 16 and 16, unless the NIC's steered
 IRQ CPUs (fewer than 16) set it to one reactor per IRQ CPU, at least 4.
 
