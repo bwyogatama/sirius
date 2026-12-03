@@ -81,6 +81,11 @@ jobs:
           pixi run -e ${{ matrix.cuda.pixi-environment }} ctest \
             --test-dir build/cache-host -L cache_host --output-on-failure --no-tests=error
 
+      - name: Test unit-test runner without a GPU
+        run: |
+          pixi run -e ${{ matrix.cuda.pixi-environment }} python -m unittest discover \
+            -s test/scripts -p 'test_run_unit_tests.py'
+
       - name: Configure sccache backend
         run: |
           if [[ -n "${SCCACHE_BUCKET}" ]]; then
