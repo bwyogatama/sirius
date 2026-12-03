@@ -47,6 +47,25 @@ factors, refresh functions, or QphH metrics to scale_bench.
 All commands run from the **project root**. TPC-H scripts live in `test/tpch_performance/`.
 The shared Python runner and scale_bench adapter also live in that directory.
 
+## Python GPU Host Prerequisite
+
+Before preparing data for an in-process Python GPU run, select an already-available
+environment whose DuckDB Python client was built from the exact DuckDB revision
+pinned by this checkout; see the [Python API guide](../../../docs/README.md#python-api).
+This applies to `performance_test.py --engine gpu|both` (including scale_bench)
+and `tpch_power_throughput.py`. Building Sirius and its CLI, or checking a Python
+package version alone, does not establish that the imported Python host matches.
+
+The Python GPU examples using `pixi run python` assume that matching client is
+installed in the selected Pixi environment. Preserve an existing compatible user
+environment and its CUDA variant. If none is available, report the prerequisite;
+building or installing a client requires separate authorization. Do not bypass
+compatibility checks or silently replace a Python workload with a CLI workload.
+CPU-only runs, data-generation clients, and CLI-based runners (including
+`performance_test.py --precmd nsys|gdb`) retain their own requirements; they do not
+load Sirius into the Python host. This prerequisite does not assert that a
+particular packaged client fails.
+
 ## GPU-Compatible Queries
 
 A query is **GPU-compatible** when it meets both criteria:
@@ -98,6 +117,9 @@ A query that **falls back internally** (Sirius fallback enabled — the default)
 **Note on illegal memory access**: once CUDA hits `cudaErrorIllegalAddress`, the device context is poisoned and **every subsequent kernel launch fails** with the same error until the process exits. If you see "illegal memory access" repeating across queries, look at the **first** occurrence — the rest are downstream noise.
 
 ## Workflow S-A: scale_bench
+
+For GPU runs, satisfy the [Python GPU host prerequisite](#python-gpu-host-prerequisite)
+before input preparation.
 
 Use the existing runner with `--benchmark scale_bench`. Do not create a separate
 runner, map the queries to TPC-H numbers, or pass `--scale-factor`.
@@ -166,6 +188,9 @@ Scripts are in `test/tpch_performance/`.
 
 ## Workflow H-A: Generate TPC-H Data
 
+For a planned Python GPU benchmark, select the matching environment under the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite) before generating data.
+
 **Dataset generation:** Check the supplied path and plausible shared locations, including the
 main checkout's `test_datasets/`, before concluding data is missing. A missing path alone does not
 mean a dataset must be generated. Generation can consume substantial time and disk, especially at
@@ -188,6 +213,9 @@ pixi run bash generate_tpch_data.sh <scale_factor> --format parquet|duckdb [--cl
 `performance_test.py` consumes either source: pass the parquet **directory** with `--data-source parquet` (default) or the `.duckdb` **file** with `--data-source duckdb`.
 
 ## Workflow H-B: Python Performance Test (regular per-query runner)
+
+For in-process GPU runs, first satisfy the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite).
 
 `performance_test.py` runs the 22 TPC-H queries against a parquet **or** duckdb dataset (`--data-source`) for either or both engines, writes per-query timings/results/logs into a structured benchmark directory, and supports pinning tables into the Sirius cache.
 
@@ -261,6 +289,9 @@ A timestamped benchmark dir `<output>/tpch_<ts>_<profile>_<engine>_iter<N>[_<NAM
 
 ## Workflow H-C: `tpch_power_throughput.py`
 
+Satisfy the [Python GPU host prerequisite](#python-gpu-host-prerequisite) before
+preparing the base dataset, refresh sets, or query streams.
+
 The official run adds the TPC-H refresh functions (RF1 insert, RF2 delete) to the query workload
 and reports the spec composite metrics. Use it whenever the user asks for a power run, throughput
 run, QphH, refresh functions, or a "TPC-H official"/"spec" benchmark.
@@ -328,6 +359,9 @@ a validation mismatch or an unexpected row-count after a refresh — treat it as
 
 # Before Running the Regular Benchmark (`performance_test.py`)
 
+For in-process GPU execution, select the matching Python environment described in
+the [Python GPU host prerequisite](#python-gpu-host-prerequisite) before data preparation.
+
 Use parameters supplied by the user and applicable runner defaults. Select the benchmark
 family first; Workflow S-A supplies scale_bench-specific constraints. For TPC-H, check that
 the dataset path, format, and scale factor match; the scale factor controls Q11's threshold. For GPU runs, use the
@@ -350,6 +384,9 @@ file alone does not establish GPU execution.
 ---
 
 # Before Running the Official Run (`tpch_power_throughput.py`)
+
+Select the matching Python environment described in the
+[Python GPU host prerequisite](#python-gpu-host-prerequisite) before data preparation.
 
 For an explicit official/spec run, use `--vary-predicates` with qgen-generated query streams;
 the runner's fixed-predicate default is not spec-compliant. If streams are missing, resolve
