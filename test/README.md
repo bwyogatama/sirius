@@ -41,6 +41,18 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
 
+## Python maintenance tests
+
+The C++ test runner has CPU-only regression tests using Python's
+standard library. From the repository root, run:
+
+```bash
+python3 -m unittest discover -s test/scripts -p 'test_run_unit_tests.py'
+```
+
+These tests need neither a GPU nor a C++ build. CI also runs them before building C++
+in its existing CUDA matrix environments.
+
 ## Performance benchmarks
 
 The [Python performance runner](tpch_performance/performance_test.py) supports
