@@ -31,6 +31,60 @@ ALLOWLIST = TEST_DIR / "orphan_test_allowlist.txt"
 # entries inside option-gated blocks (a gated test is not an orphan when its
 # option is off).
 CMAKE_TEST_REF = re.compile(r"test/cpp/[A-Za-z0-9_/]*test_[A-Za-z0-9_]+\.cpp")
+CMAKE_BRACKET_OPEN = re.compile(r"\[(=*)\[")
+
+
+def mask_cmake_comments(text: str) -> str:
+    """Replace comments with whitespace, preserving literal arguments and boundaries.
+
+    This is only a lexical scan: conditional references still count, and strings
+    are not evaluated to decide whether they become a target's source files.
+    """
+    masked = list(text)
+    index = 0
+    quoted = False
+    argument_start = True
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            # An escaped quote/hash is literal; pairs of backslashes also matter.
+            index += 2
+            argument_start = False
+            continue
+        if char == '"':
+            quoted = not quoted
+            argument_start = False
+            index += 1
+            continue
+        if quoted:
+            index += 1
+            continue
+
+        comment = char == "#"
+        bracket = (
+            CMAKE_BRACKET_OPEN.match(text, index + 1 if comment else index)
+            if comment or argument_start
+            else None
+        )
+        if bracket:
+            closing = "]" + bracket.group(1) + "]"
+            end = text.find(closing, bracket.end())
+            end = len(text) if end == -1 else end + len(closing)
+        elif comment:
+            end = text.find("\n", index)
+            end = len(text) if end == -1 else end
+        else:
+            argument_start = char in " \t\r\n()"
+            index += 1
+            continue
+
+        if comment:
+            # Do not join path fragments on either side of a bracket comment.
+            masked[index:end] = ["\n" if c == "\n" else " " for c in text[index:end]]
+        # Bracket arguments are literal, including quotes, backslashes and '#'.
+        argument_start = comment
+        index = end
+    return "".join(masked)
 
 
 def read_allowlist() -> set[str]:
@@ -51,7 +105,7 @@ def main() -> int:
     cmake_tests = {
         test
         for path in CMAKE_INPUTS
-        for test in CMAKE_TEST_REF.findall(path.read_text())
+        for test in CMAKE_TEST_REF.findall(mask_cmake_comments(path.read_text()))
     }
     allowlist = read_allowlist()
 
