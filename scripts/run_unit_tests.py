@@ -14,17 +14,18 @@ The run has five steps:
              contexts reserve most of each GPU's memory, and so do the
              [whole_gpu] tests, which take or measure a GPU's free memory.
   cuda_fault Isolated CUDA status-injection tests (Linux only). One GPU is
-             visible; the [multi_gpu] ones run in a second process with all
+             visible; the [multi_gpu] ones run in a concurrent process with all
              GPUs visible, skipped when fewer than two are.
   multi_gpu  The [multi_gpu] tests with all GPUs visible. Skipped when fewer
              than two GPUs are visible.
-  late_mat   The late-materialization tests, followed by the hidden
-             [.late_mat_fused] tests in a separate process. Both optimizations
+  late_mat   The late-materialization tests and the hidden [.late_mat_fused]
+             tests run in separate concurrent processes. Both optimizations
              are enabled by default; their master controls are SQL settings.
 
-The run stops after a step that fails. Arguments after -- are Catch2 options
+Steps run in order. A failed step finishes its submitted jobs before the run
+stops; later steps do not run. Arguments after -- are Catch2 options
 passed to every process. Every process writes its console output (unittest.log)
-and the Sirius logs to its own subdirectory of
+and the Sirius logs (sirius*.log) to its own subdirectory of
 <build-dir>/test/cpp/log.
 """
 
