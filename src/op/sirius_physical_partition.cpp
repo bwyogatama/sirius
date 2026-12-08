@@ -19,6 +19,7 @@
 #include "cuda/device_health.hpp"
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
+#include "helper/cuda_launch_error.hpp"
 #include "log/logging.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/size_arithmetic.hpp"
@@ -29,13 +30,21 @@
 #include "sirius_context.hpp"
 #include "telemetry/nvtx.hpp"
 
+#include <cudf/null_mask.hpp>
+
+#include <rmm/aligned.hpp>
 #include <rmm/error.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 
+#include <thrust/system/system_error.h>
+
+#include <cucascade/cudf/host_data_representation.hpp>
+#include <cucascade/data/disk_data_representation.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -57,7 +66,19 @@ struct owned_partition_input {
   memory_space* space;
   std::size_t bytes;
   std::vector<cudf::data_type> types;
+  std::vector<bool> nullable;
 };
+
+std::size_t aligned_column_data(cudf::size_type rows, cudf::data_type type)
+{
+  return rmm::align_up(static_cast<std::size_t>(rows) * cudf::size_of(type),
+                       rmm::CUDA_ALLOCATION_ALIGNMENT);
+}
+
+std::size_t aligned_column_mask(cudf::size_type rows)
+{
+  return rmm::align_up(cudf::bitmask_allocation_size_bytes(rows), rmm::CUDA_ALLOCATION_ALIGNMENT);
+}
 
 std::optional<owned_partition_input> inspect_owned_input(pipelineable_operator_data const& input)
 {
@@ -88,8 +109,10 @@ std::optional<owned_partition_input> inspect_owned_input(pipelineable_operator_d
 
   auto const table = gpu->get_table_view();
   if (table.num_rows() == 0 || table.num_columns() == 0) { return std::nullopt; }
-  owned_partition_input result{.space = space, .bytes = gpu->get_size_in_bytes(), .types = {}};
+  owned_partition_input result{
+    .space = space, .bytes = gpu->get_size_in_bytes(), .types = {}, .nullable = {}};
   result.types.reserve(static_cast<std::size_t>(table.num_columns()));
+  result.nullable.reserve(static_cast<std::size_t>(table.num_columns()));
   for (auto const& column : table) {
     // Raw HOST reloading can widen string offsets and temporarily retain both copies. The
     // fixed-width checkpoint path always reloads one set of data and validity buffers.
@@ -98,6 +121,7 @@ std::optional<owned_partition_input> inspect_owned_input(pipelineable_operator_d
       return std::nullopt;
     }
     result.types.push_back(column.type());
+    result.nullable.push_back(column.nullable());
   }
   return result;
 }
@@ -107,6 +131,19 @@ void complete_partition_stream(::cuda::stream_ref stream)
   auto const status = cudaStreamSynchronize(stream.get());
   check_cuda_health(status);
   CUDF_CUDA_TRY(status);
+}
+
+bool retryable_partition_failure(std::exception_ptr const& failure)
+{
+  try {
+    std::rethrow_exception(failure);
+  } catch (rmm::out_of_memory const&) {
+    return true;
+  } catch (thrust::system_error const& error) {
+    return is_retryable_launch_error(static_cast<cudaError_t>(error.code().value()));
+  } catch (...) {
+    return false;
+  }
 }
 
 // Batch 0 owns the unread source suffix. A saved retry also holds one permutation batch and
@@ -125,6 +162,10 @@ class column_partition_input final : public pipelineable_operator_data {
   bool exclude_from_memory_history() const noexcept override { return true; }
   std::size_t get_retry_checkpoint_progress() const noexcept override { return _next_column; }
   std::size_t get_estimated_size_in_bytes() const override { return _layout.bytes; }
+  std::optional<std::size_t> processing_peak_memory_estimate(
+    memory_space const* target_space) const override;
+  std::optional<input_materialization_estimate> materialization_memory_estimate(
+    memory_space const* target_space) const override;
   bool progressive() const noexcept { return _progressive; }
 
   void prepare_for_processing(memory_space const* space, ::cuda::stream_ref stream) override
@@ -147,6 +188,70 @@ class column_partition_input final : public pipelineable_operator_data {
   mutable std::vector<cudf::size_type> _offsets;
   bool _progressive = false;
 };
+
+std::optional<std::size_t> column_partition_input::processing_peak_memory_estimate(
+  memory_space const* target_space) const
+{
+  if (_next_column == 0 || (target_space != nullptr && target_space != _layout.space)) {
+    return std::nullopt;
+  }
+
+  // Fixed-width cuDF gathers operate on one childless column at a time. The data gather
+  // uses DeviceTransform without workspace. The nullable gather can additionally allocate
+  // a mask-pointer array, one device column view, and a valid-count array. Allow four
+  // aligned allocations for this metadata. The permutation and saved prefixes are already
+  // resident or counted under materialization.
+  constexpr auto gather_metadata_bytes = 4 * rmm::CUDA_ALLOCATION_ALIGNMENT;
+  std::size_t peak                     = 0;
+  std::size_t outputs                  = 0;
+  std::size_t released                 = 0;
+  for (auto c = _next_column; c < _layout.types.size(); ++c) {
+    auto const type = _layout.types[c];
+    for (std::size_t p = 1; p < _offsets.size(); ++p) {
+      auto const rows = _offsets[p] - _offsets[p - 1];
+      if (rows == 0) { continue; }
+      outputs = memory::saturating_add(outputs, aligned_column_data(rows, type));
+      if (_layout.nullable[c]) {
+        outputs = memory::saturating_add(outputs, aligned_column_mask(rows));
+      }
+    }
+    auto const with_workspace =
+      memory::saturating_add(outputs, _layout.nullable[c] ? gather_metadata_bytes : 0);
+    if (with_workspace > released) { peak = std::max(peak, with_workspace - released); }
+
+    // Raw HOST reload can drop an all-valid mask. Only credit the data allocation, which
+    // exists in every materialized source suffix for this column.
+    released = memory::saturating_add(released, aligned_column_data(_offsets.back(), type));
+  }
+  return peak;
+}
+
+std::optional<input_materialization_estimate>
+column_partition_input::materialization_memory_estimate(memory_space const* target_space) const
+{
+  if (target_space != nullptr && target_space != _layout.space) { return std::nullopt; }
+  std::size_t bytes = 0;
+  for (auto const& batch : get_data_batches()) {
+    auto const ro = batch->to_read_only();
+    if (ro.get_memory_space() == _layout.space) { continue; }
+
+    auto const* data = ro.get_data();
+    auto const* host = dynamic_cast<cucascade::host_data_representation const*>(data);
+    auto const* disk = dynamic_cast<cucascade::disk_data_representation const*>(data);
+    if (disk == nullptr && (host == nullptr || !host->get_host_table())) { return std::nullopt; }
+    auto const& columns =
+      disk != nullptr ? disk->get_disk_table().columns : host->get_host_table()->columns;
+    for (auto const& column : columns) {
+      auto const type = cudf::data_type{static_cast<cudf::type_id>(column.type_id)};
+      bytes           = memory::saturating_add(bytes, aligned_column_data(column.num_rows, type));
+      if (column.has_null_mask && (host == nullptr || column.null_count > 0)) {
+        bytes = memory::saturating_add(bytes, aligned_column_mask(column.num_rows));
+      }
+    }
+  }
+  // Fixed-width raw uploads or reads allocate their final data and mask buffers directly.
+  return input_materialization_estimate{.retained_bytes = bytes, .peak_bytes = bytes};
+}
 
 std::vector<batch_ptr> column_partition_input::partition(
   partition_spec const& spec,
@@ -199,11 +304,19 @@ std::vector<batch_ptr> column_partition_input::partition(
   for (std::size_t i = 0; i < prefixes.size(); ++i) {
     prefixes[i].reserve(count);
     prefix_checkpoints.emplace_back(space);
-    prefix_batches.push_back(start == 0
-                               ? make_data_batch(std::make_unique<cudf::table>(), space, stream, {})
-                               : batches[i + 2]);
+    auto& checkpoint = prefix_checkpoints.back();
+    checkpoint.representation->record_writer_event(stream);
+    if (start == 0) {
+      // The new batch already holds the preallocated checkpoint. It won't be read until
+      // fill() has installed the completed columns and the batch has entered the retry input.
+      prefix_batches.push_back(
+        cucascade::data_batch::make(get_next_batch_id(), std::move(checkpoint.representation)));
+    } else {
+      prefix_batches.push_back(batches[i + 2]);
+    }
   }
   gpu_table_checkpoint source_checkpoint(space);
+  source_checkpoint.representation->record_writer_event(stream);
   std::vector<batch_ptr> output;
   output.reserve(maps.size());
 
@@ -215,21 +328,30 @@ std::vector<batch_ptr> column_partition_input::partition(
   for (auto const& prefix : prefix_batches) {
     prefix_owners.push_back(prefix->to_mutable());
   }
-  auto source =
-    source_owner.get_data()->cast<gpu_table_representation>().release_table(stream)->release();
-  if (start != 0) {
-    for (std::size_t i = 0; i < prefixes.size(); ++i) {
-      auto previous = prefix_owners[i]
-                        .get_data()
-                        ->cast<gpu_table_representation>()
-                        .release_table(stream)
-                        ->release();
-      std::move(previous.begin(), previous.end(), std::back_inserter(prefixes[i]));
+  columns source;
+  bool source_taken          = false;
+  std::size_t prefixes_taken = 0;
+  auto clear_consumed_input  = [&] {
+    if (source_taken) { source_checkpoint.install(source_owner, {}); }
+    for (std::size_t i = 0; i < prefixes_taken; ++i) {
+      prefix_checkpoints[i].install(prefix_owners[i], {});
     }
-  }
-
+  };
   auto next = start;
   try {
+    source =
+      source_owner.get_data()->cast<gpu_table_representation>().release_table(stream)->release();
+    source_taken = true;
+    if (start != 0) {
+      for (; prefixes_taken < prefixes.size(); ++prefixes_taken) {
+        auto previous = prefix_owners[prefixes_taken]
+                          .get_data()
+                          ->cast<gpu_table_representation>()
+                          .release_table(stream)
+                          ->release();
+        std::move(previous.begin(), previous.end(), std::back_inserter(prefixes[prefixes_taken]));
+      }
+    }
     for (; next < count; ++next) {
       auto& column  = source[next - start];
       auto gathered = gather_hash_partition_column(column->view(), populated_maps, stream, mr);
@@ -239,52 +361,72 @@ std::vector<batch_ptr> column_partition_input::partition(
       // The async pool orders the free after every destination's gather on this task stream.
       column.reset();
     }
-  } catch (rmm::out_of_memory const&) {
+  } catch (...) {
+    auto const failure = std::current_exception();
+    // Keep the permutation and any outstanding reads alive through the drain. Once it
+    // succeeds, no writes to a restored batch are pending, so the pre-recorded events are
+    // sufficient for spill and preparation. Do not allocate an event while handling OOM.
     complete_partition_stream(stream);
-    source_checkpoint.representation->record_writer_event(stream);
-    if (next != 0) {
-      for (auto& checkpoint : prefix_checkpoints) {
-        checkpoint.representation->record_writer_event(stream);
-      }
+    if (!retryable_partition_failure(failure)) {
+      clear_consumed_input();
+      std::rethrow_exception(failure);
     }
 
-    source.erase(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(next - start));
-    source_checkpoint.install(source_owner, std::move(source));
-    if (next != 0) {
+    if (source_taken) {
+      source.erase(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(next - start));
+      source_checkpoint.install(source_owner, std::move(source));
+    }
+    if (start == 0 && next != 0) {
       for (std::size_t i = 0; i < prefixes.size(); ++i) {
-        prefix_checkpoints[i].install(prefix_owners[i], std::move(prefixes[i]));
+        prefix_checkpoints[i].fill(std::move(prefixes[i]));
       }
-      if (start == 0) {
-        append_retry_batch(std::move(route_batch));
-        for (auto& batch : prefix_batches) {
-          append_retry_batch(std::move(batch));
-        }
+      append_retry_batch(std::move(route_batch));
+      for (auto& batch : prefix_batches) {
+        append_retry_batch(std::move(batch));
+      }
+    } else {
+      for (std::size_t i = 0; i < prefixes_taken; ++i) {
+        prefix_checkpoints[i].install(prefix_owners[i], std::move(prefixes[i]));
       }
     }
     _next_column = next;
-    throw;
+    std::rethrow_exception(failure);
   }
 
-  complete_partition_stream(stream);
-  source_checkpoint.install(source_owner, {});
-  for (std::size_t i = 0; start != 0 && i < prefixes.size(); ++i) {
-    prefix_checkpoints[i].install(prefix_owners[i], {});
-  }
-  std::size_t populated = 0;
-  for (auto const& map : maps) {
-    if (map.is_empty()) {
-      columns empty;
-      empty.reserve(count);
-      for (auto const type : _layout.types) {
-        empty.push_back(cudf::make_empty_column(type));
+  // Build and record the outputs while the gathers can still be running. The route's read
+  // lock remains held until this stream is drained, including when output wrapping fails.
+  try {
+    std::size_t populated = 0;
+    for (auto const& map : maps) {
+      if (map.is_empty()) {
+        columns empty;
+        empty.reserve(count);
+        for (auto const type : _layout.types) {
+          empty.push_back(cudf::make_empty_column(type));
+        }
+        output.push_back(make_data_batch(
+          std::make_unique<cudf::table>(std::move(empty)), space, stream, telemetry));
+      } else {
+        output.push_back(
+          make_compact_data_batch(std::make_unique<cudf::table>(std::move(prefixes[populated++])),
+                                  space,
+                                  stream,
+                                  telemetry));
       }
-      output.push_back(
-        make_data_batch(std::make_unique<cudf::table>(std::move(empty)), space, stream, telemetry));
-    } else {
-      output.push_back(make_compact_data_batch(
-        std::make_unique<cudf::table>(std::move(prefixes[populated++])), space, stream, telemetry));
     }
+  } catch (...) {
+    auto const failure = std::current_exception();
+    complete_partition_stream(stream);
+    clear_consumed_input();
+    // The source is fully consumed, and some prefixes may already have been installed in
+    // output batches. Never let a retryable exception escape from this terminal stage.
+    if (retryable_partition_failure(failure)) {
+      std::throw_with_nested(std::runtime_error("Could not finish outputs for PARTITION"));
+    }
+    std::rethrow_exception(failure);
   }
+  complete_partition_stream(stream);
+  clear_consumed_input();
   return output;
 }
 
@@ -776,9 +918,9 @@ std::size_t sirius_physical_partition::no_history_peak_memory_estimate(
       (resolved->mode != partition_mode::hash || resolved->placement->num_partitions() == 1)) {
     return 0;
   }
-  // Keep the cold-start allowance for cuDF routing and gather workspace, partition skew,
-  // and allocator padding until allocation traces are available across key and row widths.
-  return sirius::memory::saturating_mul(stats.bytes, std::size_t{2});
+  auto const partitions = resolved ? resolved->placement->num_partitions() : 0;
+  return hash_partition_memory_estimate(
+    stats.bytes, stats.rows.value_or(0), partitions, types.size());
 }
 
 }  // namespace op

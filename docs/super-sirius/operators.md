@@ -637,26 +637,35 @@ Complex join keys are materialized into columns before this description is const
 - **Dynamic filters:** a hash-join build-input observer records arrivals, certifies before claims,
   contributes before scatter, publishes after successful scatter, and closes on finalization.
 - **Column gathers.** Hash routing computes one row permutation and the destination offsets
-  from the prepared keys. Each column gathers directly into the destination tables, with one
-  task-stream gather per nonempty destination. Key casts only affect routing. Dictionary
-  keys and costly dictionary payloads retain the existing decoded string output.
+  from the prepared keys. Each column gathers directly into the destination tables on the task
+  stream. A dictionary payload may first gather one destination to measure its key allocation.
+  Key casts only affect routing. Decoded dictionary keys are gathered and released before
+  building the other destination columns.
 - **Owned-source release.** A standalone PARTITION can release each fixed-width source column
   once every destination has gathered it. The batch must be exclusively claimed, compact,
   and allocated through the same GPU space's CUDA async pool with per-thread tracking. A
   filter whose evaluator uses that allocator can supply such a batch. Other inputs still
   gather directly while holding their source. A build-input observer needs the original
   batch throughout its contribution and publication, so its task uses the shared read path.
-- **Retry.** An allocation failure rolls back the destination columns for the current source
-  column. The unconsumed source, routing permutation, and completed destination prefixes can
-  spill as raw batches and resume on the original GPU. Empty destinations need no checkpoint
-  batch. The task publishes the destinations after their tables are complete.
+- **Retry.** An allocation failure or a retryable CUDA launch failure rolls back the destination
+  columns for the current source column. Before taking ownership of the source, the task records
+  events for the checkpoint tables. It waits for the task stream to finish before saving the
+  unconsumed source, routing permutation, and completed destination prefixes. The saved batches
+  can spill in raw form and resume on the original GPU. Empty destinations need no checkpoint
+  batch. A resumed reservation accounts for aligned raw reload buffers and the peak of the
+  remaining gathers, with credit for previously released data on that attempt. The cold-start
+  estimate keeps the byte-based allowance and adds bounds for narrow-row routing and separately
+  aligned destination buffers. The task publishes the destinations after their tables are complete.
 - **Allocation trace.** `hash_partition::key_preparation`, `hash_partition::routing`,
-  `hash_partition::stable_routing`, `hash_partition::stable_offsets`, and
-  `hash_partition::gather_column` mark phases. Trace logs report key casts and dictionary
-  decoding, the retained permutation and offsets, plus destination and temporary gather
-  bytes. The unordered routing range includes cuDF's histogram and scan scratch. The
-  cold-start reservation continues to use the two-times-input allowance pending GPU
-  allocation measurements across narrow rows, skew, and multiple destinations.
+  `hash_partition::stable_routing`, `hash_partition::stable_offsets`,
+  `hash_partition::payload_dictionary_decode`, and `hash_partition::gather_column` mark phases.
+  Trace logs report retained key casts and decoded buffers, permutation and offset bytes, and
+  destination and temporary gather bytes. For CUDA allocation profiling, the inner
+  `hash_partition::unordered_cudf` range scopes cuDF's internal histogram, scan, and permutation
+  allocations. The permutation is the allocation retained after that call. Use allocation
+  lifetimes inside the range to measure its transient workspace separately. These trace logs
+  report requested buffer sizes. Compare aligned reservation charges and physical pool high
+  water separately.
 
 ### `sirius_physical_build_filter` — `BUILD_FILTER`
 **File:** `src/op/dynamic_filter/sirius_physical_build_filter.hpp`

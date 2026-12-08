@@ -20,6 +20,7 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/wire.hpp"
 #include "log/logging.hpp"
+#include "memory/size_arithmetic.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
 #include "sirius/exception.hpp"
 
@@ -316,7 +317,12 @@ std::size_t sirius_physical_exchange_sink::no_history_peak_memory_estimate(
 {
   // Hash and range hold a partitioned copy beside their input, and a NULL-key split one more
   // before it; broadcast and gather send the input itself.
-  using mode        = exchange_spec::mode;
+  using mode = exchange_spec::mode;
+  if (_spec.routing == mode::hash && _service->world_size() > 1) {
+    auto const hash = hash_partition_memory_estimate(
+      stats.bytes, stats.rows.value_or(0), _service->world_size(), types.size());
+    return _spec.null_keys_to_every_worker ? memory::saturating_add(hash, stats.bytes) : hash;
+  }
   bool const splits = _spec.routing == mode::hash || _spec.routing == mode::range;
   if (!splits) { return 0; }
   return stats.bytes * (_spec.null_keys_to_every_worker ? 3 : 2);

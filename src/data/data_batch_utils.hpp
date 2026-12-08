@@ -239,6 +239,9 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
 struct gpu_table_checkpoint {
   explicit gpu_table_checkpoint(cucascade::memory::memory_space& space);
 
+  /// Fill the table already owned by this representation, before any reader can see it.
+  void fill(std::vector<std::unique_ptr<cudf::column>> columns);
+
   void install(cucascade::mutable_data_batch& owner,
                std::vector<std::unique_ptr<cudf::column>> columns);
 

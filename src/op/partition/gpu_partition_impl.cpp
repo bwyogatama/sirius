@@ -38,6 +38,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/aligned.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda_runtime.h>
@@ -75,15 +76,14 @@ std::unique_ptr<cudf::column> partition_ids(cudf::table_view const& input,
   return cudf::cast(ids->view(), cudf::data_type{cudf::type_id::INT32}, stream, temp_mr);
 }
 
-/// Hash-partitions @p input and keeps the input order within each partition, which lets a merge of
-/// partitions of sorted inputs treat them as sorted. A row's partition is its MurmurHash3 row hash
-/// with @p seed modulo @p num_partitions, which is how `cudf::hash_partition` assigns rows too, so
-/// equal keys land in the same partition whichever of the two functions partitions a batch.
-hash_partition_routing stable_hash_partition(cudf::table_view const& keys,
-                                             int num_partitions,
-                                             uint32_t seed,
-                                             ::cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+/// Compute the row permutation from @p keys, preserving input order inside each partition.
+/// Each row has the same partition as in cudf::hash_partition: its MurmurHash3 row hash with
+/// @p seed modulo @p num_partitions.
+hash_partition_routing make_stable_hash_partition_routing(cudf::table_view const& keys,
+                                                          int num_partitions,
+                                                          uint32_t seed,
+                                                          ::cuda::stream_ref stream,
+                                                          rmm::device_async_resource_ref mr)
 {
   nvtx_scoped_range routing_range{"hash_partition::stable_routing"};
   auto const temp_mr = cudf::get_current_device_resource_ref();
@@ -130,7 +130,8 @@ hash_partition_routing stable_hash_partition(cudf::table_view const& keys,
 cudf::table_view prepare_hash_keys(cudf::table_view const& input,
                                    std::vector<int> const& key_indices,
                                    std::vector<cudf::data_type> const& cast_types,
-                                   std::vector<std::unique_ptr<cudf::column>>& owners,
+                                   std::vector<std::unique_ptr<cudf::column>>& decoded,
+                                   std::vector<std::unique_ptr<cudf::column>>& casts,
                                    ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
@@ -140,11 +141,16 @@ cudf::table_view prepare_hash_keys(cudf::table_view const& input,
   [[maybe_unused]] std::size_t decode_bytes = 0;
   [[maybe_unused]] std::size_t cast_bytes   = 0;
   for (std::size_t i = 0; i < key_indices.size(); ++i) {
-    auto key = input.column(key_indices[i]);
+    auto const index = key_indices[i];
+    auto key         = input.column(index);
     if (key.type().id() == cudf::type_id::DICTIONARY32) {
-      owners.push_back(decode_dictionary_carrier(key, stream, mr));
-      decode_bytes = memory::saturating_add(decode_bytes, owners.back()->alloc_size());
-      key          = owners.back()->view();
+      if (decoded.empty()) { decoded.resize(static_cast<std::size_t>(input.num_columns())); }
+      auto& decoded_key = decoded[index];
+      if (!decoded_key) {
+        decoded_key  = decode_dictionary_carrier(key, stream, mr);
+        decode_bytes = memory::saturating_add(decode_bytes, decoded_key->alloc_size());
+      }
+      key = decoded_key->view();
     }
     if (i < cast_types.size() && cast_types[i].id() != cudf::type_id::EMPTY) {
       // A HUGEINT join key hashes as its INT64 wrap, like its BIGINT partner.
@@ -154,8 +160,8 @@ cudf::table_view prepare_hash_keys(cudf::table_view const& input,
                                    : restore_prepared_key(key, cast_types[i], stream, mr);
       if (cast) {
         cast_bytes = memory::saturating_add(cast_bytes, cast->alloc_size());
-        owners.push_back(std::move(cast));
-        key = owners.back()->view();
+        casts.push_back(std::move(cast));
+        key = casts.back()->view();
       }
     }
     keys.push_back(key);
@@ -170,11 +176,10 @@ cudf::table_view prepare_hash_keys(cudf::table_view const& input,
 /// Whether splitting a batch of @p batch_bytes into @p num_partitions copies too many of carrier
 /// @p column's keys: each partition copies them whole, which is too much once the keys times the
 /// partitions exceed an eighth of the batch.
-bool costly_carrier(cudf::column const& column, int num_partitions, std::size_t batch_bytes)
+bool costly_carrier(cudf::column const& column, std::size_t num_partitions, std::size_t batch_bytes)
 {
   return column.type().id() == cudf::type_id::DICTIONARY32 &&
-         memory::saturating_mul(dictionary_keys_bytes(column),
-                                static_cast<std::size_t>(num_partitions)) > batch_bytes / 8;
+         memory::saturating_mul(dictionary_keys_bytes(column), num_partitions) > batch_bytes / 8;
 }
 
 std::unique_ptr<cudf::column> gather_column(cudf::column_view const& source,
@@ -217,22 +222,22 @@ std::unique_ptr<cudf::column> gather_column(cudf::column_view const& source,
 std::vector<std::unique_ptr<cudf::column>> gather_dictionary_column(
   cudf::column_view const& source,
   std::vector<cudf::column_view> const& maps,
-  bool is_key,
   std::size_t batch_bytes,
   ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
-  if (is_key) {
-    auto decoded = decode_dictionary_carrier(source, stream, mr);
-    return gather_hash_partition_column(decoded->view(), maps, stream, mr);
-  }
-
   auto const first = std::ranges::find_if(maps, [](auto const& map) { return !map.is_empty(); });
   if (first == maps.end()) { return gather_hash_partition_column(source, maps, stream, mr); }
   auto initial = gather_column(source, *first, stream, mr);
-  if (costly_carrier(*initial, static_cast<int>(maps.size()), batch_bytes)) {
+  if (costly_carrier(*initial, maps.size(), batch_bytes)) {
     initial.reset();
-    auto decoded = decode_dictionary_carrier(source, stream, mr);
+    auto decoded = [&] {
+      nvtx_scoped_range decode_range{"hash_partition::payload_dictionary_decode"};
+      return decode_dictionary_carrier(source, stream, mr);
+    }();
+    log::log_noexcept([&] {
+      SIRIUS_LOG_TRACE("PARTITION dictionary payload: decoded_bytes={}", decoded->alloc_size());
+    });
     return gather_hash_partition_column(decoded->view(), maps, stream, mr);
   }
   std::vector<std::unique_ptr<cudf::column>> result;
@@ -243,12 +248,11 @@ std::vector<std::unique_ptr<cudf::column>> gather_dictionary_column(
   return result;
 }
 
-}  // namespace
-
-hash_partition_routing make_hash_partition_routing(
+hash_partition_routing make_hash_partition_routing_impl(
   cudf::table_view const& input,
   std::vector<int> const& key_indices,
   std::vector<cudf::data_type> const& key_cast_types,
+  std::vector<std::unique_ptr<cudf::column>>& decoded_keys,
   int num_partitions,
   uint32_t seed,
   bool preserve_input_order,
@@ -263,31 +267,34 @@ hash_partition_routing make_hash_partition_routing(
             std::vector<cudf::size_type>(static_cast<std::size_t>(num_partitions) + 1)};
   }
 
-  std::vector<std::unique_ptr<cudf::column>> prepared_keys;
+  std::vector<std::unique_ptr<cudf::column>> casts;
   auto const keys =
-    prepare_hash_keys(input, key_indices, key_cast_types, prepared_keys, stream, mr);
+    prepare_hash_keys(input, key_indices, key_cast_types, decoded_keys, casts, stream, mr);
   if (preserve_input_order && keys.num_columns() == 1) {
     auto const key = keys.column(0);
     if (cudf::is_fixed_width(key.type()) && !cudf::is_floating_point(key.type()) &&
         keys_ascending(key, stream)) {
-      return stable_hash_partition(keys, num_partitions, seed, stream, mr);
+      return make_stable_hash_partition_routing(keys, num_partitions, seed, stream, mr);
     }
   }
 
   nvtx_scoped_range routing_range{"hash_partition::routing"};
   auto const temp_mr = cudf::get_current_device_resource_ref();
   cudf::numeric_scalar<cudf::size_type> const first_row(0, true, stream, temp_mr);
-  auto const row_ids = cudf::sequence(input.num_rows(), first_row, stream, temp_mr);
-  // Clear an earlier sticky error before cuDF's CUB launch checks.
-  (void)cudaGetLastError();
-  auto [routed, offsets] = cudf::hash_partition(cudf::table_view({row_ids->view()}),
-                                                keys,
-                                                num_partitions,
-                                                cudf::hash_id::HASH_MURMUR3,
-                                                seed,
-                                                stream,
-                                                mr);
-  auto columns           = routed->release();
+  auto const row_ids     = cudf::sequence(input.num_rows(), first_row, stream, temp_mr);
+  auto [routed, offsets] = [&] {
+    nvtx_scoped_range cudf_range{"hash_partition::unordered_cudf"};
+    // Clear an earlier sticky error before cuDF's CUB launch checks.
+    (void)cudaGetLastError();
+    return cudf::hash_partition(cudf::table_view({row_ids->view()}),
+                                keys,
+                                num_partitions,
+                                cudf::hash_id::HASH_MURMUR3,
+                                seed,
+                                stream,
+                                mr);
+  }();
+  auto columns = routed->release();
   log::log_noexcept([&] {
     SIRIUS_LOG_TRACE(
       "PARTITION routing: row_id_bytes={}, permutation_bytes={}, host_offsets_bytes={}",
@@ -296,6 +303,53 @@ hash_partition_routing make_hash_partition_routing(
       offsets.size() * sizeof(cudf::size_type));
   });
   return {std::move(columns.front()), std::move(offsets)};
+}
+
+}  // namespace
+
+std::size_t hash_partition_memory_estimate(std::size_t bytes,
+                                           std::size_t rows,
+                                           std::size_t partitions,
+                                           std::size_t columns)
+{
+  auto const byte_allowance = memory::saturating_mul(bytes, 2);
+  if (rows == 0) { return byte_allowance; }
+
+  auto const permutation = memory::saturating_mul(rows, sizeof(cudf::size_type));
+  // Row IDs and the reordered permutation are simultaneous. Leave room for additional
+  // row-index arrays during hashing or stable ordering, and for device partition offsets.
+  auto const routing =
+    memory::saturating_add(memory::saturating_mul(permutation, 4),
+                           memory::saturating_mul(partitions, 2 * sizeof(cudf::size_type)));
+  // Nonempty destinations allocate their data and validity separately. Empty ones have no
+  // GPU buffers. Up to one alignment unit of padding per buffer is a conservative allowance.
+  auto const padding =
+    memory::saturating_mul(memory::saturating_mul(std::min(rows, partitions), columns),
+                           2 * rmm::CUDA_ALLOCATION_ALIGNMENT);
+  auto const scatter = memory::saturating_add(memory::saturating_add(bytes, permutation), padding);
+  return std::max({byte_allowance, routing, scatter});
+}
+
+hash_partition_routing make_hash_partition_routing(
+  cudf::table_view const& input,
+  std::vector<int> const& key_indices,
+  std::vector<cudf::data_type> const& key_cast_types,
+  int num_partitions,
+  uint32_t seed,
+  bool preserve_input_order,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  std::vector<std::unique_ptr<cudf::column>> decoded_keys;
+  return make_hash_partition_routing_impl(input,
+                                          key_indices,
+                                          key_cast_types,
+                                          decoded_keys,
+                                          num_partitions,
+                                          seed,
+                                          preserve_input_order,
+                                          stream,
+                                          mr);
 }
 
 std::vector<cudf::column_view> hash_partition_maps(cudf::column_view const& row_order,
@@ -336,35 +390,49 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::hash_par
   uint32_t seed,
   bool preserve_input_order)
 {
-  auto const mr          = memory_space.get_default_allocator();
-  auto const table       = get_cudf_table_view(input);
-  auto const routing     = make_hash_partition_routing(table,
-                                                   partition_key_idx,
-                                                   partition_key_cast_types,
-                                                   num_partitions,
-                                                   seed,
-                                                   preserve_input_order,
-                                                   stream,
-                                                   mr);
+  auto const mr    = memory_space.get_default_allocator();
+  auto const table = get_cudf_table_view(input);
+  std::vector<std::unique_ptr<cudf::column>> decoded_keys;
+  auto const routing     = make_hash_partition_routing_impl(table,
+                                                        partition_key_idx,
+                                                        partition_key_cast_types,
+                                                        decoded_keys,
+                                                        num_partitions,
+                                                        seed,
+                                                        preserve_input_order,
+                                                        stream,
+                                                        mr);
   auto const maps        = hash_partition_maps(routing.row_order->view(), routing.offsets, stream);
   auto const batch_bytes = input.get_data()->get_size_in_bytes();
   std::vector<std::vector<std::unique_ptr<cudf::column>>> outputs(maps.size());
   for (auto& output : outputs) {
-    output.reserve(static_cast<std::size_t>(table.num_columns()));
+    output.resize(static_cast<std::size_t>(table.num_columns()));
+  }
+  auto store_column = [&](std::size_t column,
+                          std::vector<std::unique_ptr<cudf::column>> scattered) {
+    for (std::size_t p = 0; p < outputs.size(); ++p) {
+      outputs[p][column] = std::move(scattered[p]);
+    }
+  };
+  // Decoded keys are expanded columns. Scatter and release them first, before building
+  // the other destination columns, while retaining their original positions in the output.
+  for (std::size_t c = 0; c < decoded_keys.size(); ++c) {
+    if (!decoded_keys[c]) { continue; }
+    store_column(c, gather_hash_partition_column(decoded_keys[c]->view(), maps, stream, mr));
+    decoded_keys[c].reset();
   }
   for (cudf::size_type c = 0; c < table.num_columns(); ++c) {
+    if (outputs.front()[c]) { continue; }
     auto const source = table.column(c);
-    auto scattered    = source.type().id() == cudf::type_id::DICTIONARY32
-                          ? gather_dictionary_column(
-                           source,
-                           maps,
-                           std::ranges::find(partition_key_idx, c) != partition_key_idx.end(),
-                           batch_bytes,
-                           stream,
-                           mr)
-                          : gather_hash_partition_column(source, maps, stream, mr);
-    for (std::size_t p = 0; p < outputs.size(); ++p) {
-      outputs[p].push_back(std::move(scattered[p]));
+    if (source.type().id() != cudf::type_id::DICTIONARY32) {
+      store_column(c, gather_hash_partition_column(source, maps, stream, mr));
+    } else if (source.is_empty() &&
+               std::ranges::find(partition_key_idx, c) != partition_key_idx.end()) {
+      // Routing skips empty input, but an empty dictionary key still produces strings.
+      auto const empty = cudf::make_empty_column(cudf::type_id::STRING);
+      store_column(c, gather_hash_partition_column(empty->view(), maps, stream, mr));
+    } else {
+      store_column(c, gather_dictionary_column(source, maps, batch_bytes, stream, mr));
     }
   }
 
@@ -413,7 +481,10 @@ std::vector<std::shared_ptr<cucascade::data_batch>> gpu_partition_impl::evenly_p
   std::vector<std::unique_ptr<cudf::column>> decoded_carriers;
   auto const batch_bytes = input.get_data()->get_size_in_bytes();
   for (cudf::size_type c = 0; c < input_table.num_columns(); ++c) {
-    if (!costly_carrier(first->get_column(c), num_partitions, batch_bytes)) { continue; }
+    if (!costly_carrier(
+          first->get_column(c), static_cast<std::size_t>(num_partitions), batch_bytes)) {
+      continue;
+    }
     decoded_carriers.push_back(decode_dictionary_carrier(columns[c], stream, mr));
     columns[c] = decoded_carriers.back()->view();
   }

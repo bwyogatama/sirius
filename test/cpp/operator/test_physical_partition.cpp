@@ -15,6 +15,9 @@
  */
 
 #include "compression/compressed_representation.hpp"
+#include "compression/spill_compression.hpp"
+#include "creator/task_creator.hpp"
+#include "data/convertible_gpu_pipeline_task.hpp"
 #include "data/sirius_converter_registry.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "helper/type_conversions.hpp"
@@ -28,15 +31,24 @@
 #include "operator_test_utils.hpp"
 #include "operator_type_traits.hpp"
 #include "partitioned_join_test_utils.hpp"
+#include "pipeline/completion_handler.hpp"
+#include "pipeline/gpu_pipeline_task.hpp"
 #include "pipeline/sirius_pipeline.hpp"
+#include "pipeline/task_scheduler.hpp"
 #include "planner/late_mat_plan_pass.hpp"
+#include "utils/convertible_task_test_utils.hpp"
 #include "utils/cudf_column_builders.hpp"
 #include "utils/data_utils.hpp"
+#include "utils/isolated_checkpoint_test.hpp"
+#include "utils/telemetry_utils.hpp"
 #include "utils/test_physical_operator.hpp"
+
+#include <cudf/partitioning.hpp>
 
 #include <rmm/aligned.hpp>
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
+#include <rmm/device_buffer.hpp>
 #include <rmm/error.hpp>
 
 #include <absl/cleanup/cleanup.h>
@@ -48,13 +60,18 @@
 #include <op/sirius_physical_hash_join.hpp>
 #include <op/sirius_physical_partition.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -70,6 +87,35 @@ namespace {
 using namespace sirius::test::operator_utils;
 
 constexpr std::size_t mib = std::size_t{1} << 20;
+
+class partition_retry_task final : public sirius::pipeline::gpu_pipeline_task {
+ public:
+  using retry_hook =
+    std::function<std::unique_ptr<gpu_pipeline_task>(std::unique_ptr<gpu_pipeline_task>)>;
+
+  partition_retry_task(uint64_t id,
+                       std::unique_ptr<sirius::pipeline::gpu_pipeline_task_local_state> local,
+                       std::shared_ptr<sirius::pipeline::gpu_pipeline_task_global_state> global,
+                       rmm::device_buffer pressure,
+                       retry_hook on_retry)
+    : gpu_pipeline_task(id, {}, std::move(local), std::move(global)),
+      _pressure(std::move(pressure)),
+      _on_retry(std::move(on_retry))
+  {
+  }
+
+  std::unique_ptr<gpu_pipeline_task> create_rescheduled_task(
+    uint64_t task_id,
+    std::unique_ptr<sirius::pipeline::sirius_pipeline_task_local_state> local) override
+  {
+    _pressure.reset();
+    return _on_retry(gpu_pipeline_task::create_rescheduled_task(task_id, std::move(local)));
+  }
+
+ private:
+  std::optional<rmm::device_buffer> _pressure;
+  retry_hook _on_retry;
+};
 
 }  // namespace
 
@@ -112,20 +158,42 @@ TEST_CASE("sirius_physical_partition barrier hook preserves build and right-fami
   CHECK(right.probe_partition->input_barrier_for(projection) == MemoryBarrierType::FULL);
 }
 
+TEST_CASE("Hash PARTITION cold estimate includes routing for narrow inputs",
+          "[physical_partition][partition_memory]")
+{
+  sirius_physical_partition partition(
+    sirius::from_duckdb_vec({LogicalType::TINYINT}), 0, partition_spec{{0}});
+  partition.set_fixed_layout(fixed_hash_layout(4));
+  constexpr std::size_t rows = 64 * 1024;
+  auto const peak            = partition.no_history_peak_memory_estimate(
+    {.num_batches = 1, .bytes = rows * sizeof(int8_t), .rows = rows});
+  CHECK(peak >= 2 * rows * sizeof(cudf::size_type));
+}
+
 TEST_CASE("Hash PARTITION resumes completed columns after spilling its routing and partial tables",
           "[physical_partition][partition_memory]")
 {
-  auto manager    = initialize_memory_manager(1, {.per_stream_tracking = false});
+  if (sirius::test::run_isolated()) { return; }
+
+  using namespace std::chrono_literals;
+  using sirius::pipeline::gpu_pipeline_task;
+  using sirius::pipeline::gpu_pipeline_task_global_state;
+  using sirius::pipeline::gpu_pipeline_task_local_state;
+
+  auto manager = initialize_memory_manager(
+    1, {.gpu_bytes = 16 * mib, .gpu_reservation_fraction = 1.0, .per_stream_tracking = false});
   auto& space     = *manager->get_memory_space(Tier::GPU, 0);
   auto* allocator = space.get_memory_resource_of<Tier::GPU>();
   rmm::cuda_set_device_raii const device{rmm::cuda_device_id{space.get_device_id()}};
   rmm::cuda_stream const first_stream;
   rmm::cuda_stream const retry_stream;
   auto const mr                      = space.get_default_allocator();
-  constexpr int row_count            = 32;
+  constexpr int row_count            = 8;
   constexpr std::size_t column_count = 160;
-  constexpr int destinations         = 4;
-  constexpr std::size_t ample_bytes  = 8 * mib;
+  // Having more destinations than rows guarantees that checkpoint recovery also has to
+  // reconstruct empty buckets interspersed with the saved nonempty prefixes.
+  constexpr int destinations        = row_count + 1;
+  constexpr std::size_t ample_bytes = 8 * mib;
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   std::vector<int32_t> values(row_count);
@@ -135,6 +203,50 @@ TEST_CASE("Hash PARTITION resumes completed columns after spilling its routing a
       cudf::data_type{cudf::type_id::INT32}, values, {}, first_stream, mr));
   }
   auto source = std::make_unique<cudf::table>(std::move(columns));
+
+  std::vector<std::vector<int32_t>> expected(destinations);
+  {
+    auto const keys           = cudf::table_view({source->get_column(0).view()});
+    auto [reordered, offsets] = cudf::hash_partition(keys,
+                                                     std::vector<cudf::size_type>{0},
+                                                     destinations,
+                                                     cudf::hash_id::HASH_MURMUR3,
+                                                     cudf::DEFAULT_HASH_SEED,
+                                                     first_stream,
+                                                     mr);
+    REQUIRE(offsets.size() == destinations + 1);
+    auto const rows = copy_column_to_host<int32_t>(reordered->get_column(0).view(), first_stream);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      expected[i].assign(rows.begin() + offsets[i], rows.begin() + offsets[i + 1]);
+      std::sort(expected[i].begin(), expected[i].end());
+    }
+  }
+  auto const populated =
+    std::ranges::count_if(expected, [](auto const& rows) { return !rows.empty(); });
+  REQUIRE(populated > 1);
+
+  auto check_bucket = [&](std::size_t bucket, cudf::table_view const& view) {
+    CAPTURE(bucket);
+    REQUIRE(view.num_columns() == column_count);
+    REQUIRE(static_cast<std::size_t>(view.num_rows()) == expected[bucket].size());
+    REQUIRE(view.column(0).type().id() == cudf::type_id::INT32);
+    auto const row_ids = copy_column_to_host<int32_t>(view.column(0));
+    auto membership    = row_ids;
+    std::sort(membership.begin(), membership.end());
+    REQUIRE(membership == expected[bucket]);
+    for (std::size_t column = 1; column < column_count; ++column) {
+      CAPTURE(column);
+      auto const payload = view.column(static_cast<cudf::size_type>(column));
+      REQUIRE(payload.type().id() == cudf::type_id::INT32);
+      auto const values = copy_column_to_host<int32_t>(payload);
+      auto wanted       = row_ids;
+      auto const delta  = static_cast<int32_t>(column * row_count);
+      for (auto& id : wanted) {
+        id += delta;
+      }
+      CHECK(values == wanted);
+    }
+  };
 
   auto attach = [&](::cuda::stream_ref stream, std::size_t bytes) {
     auto reservation = space.make_reservation_or_null(bytes);
@@ -169,52 +281,215 @@ TEST_CASE("Hash PARTITION resumes completed columns after spilling its routing a
   CHECK(input->get_preferred_device_id() == space.get_device_id());
   CHECK(input->exclude_from_memory_history());
 
-  auto run = [&](::cuda::stream_ref stream, std::size_t bytes) {
-    attach(stream, bytes);
-    auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(stream); });
-    input->prepare_for_processing(&space, stream);
-    return partition.execute(*input, stream);
-  };
   // Every populated destination's allocation is rounded separately. Many such narrow columns
   // fit after routing, then the destination buffers accumulate faster than the source frees.
-  REQUIRE_THROWS_AS(run(first_stream, routing_peak + 16 * rmm::CUDA_ALLOCATION_ALIGNMENT),
-                    rmm::out_of_memory);
-  auto const completed = input->get_retry_checkpoint_progress();
-  REQUIRE(completed > 0);
-  REQUIRE(completed < column_count);
-
-  auto const& batches = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
-  REQUIRE(batches.size() > 2);
-  CHECK(sirius::get_cudf_table_view(*batches[0]).num_columns() == column_count - completed);
-  CHECK(sirius::get_cudf_table_view(*batches[1]).num_columns() == 1);
+  auto const grant = routing_peak + 16 * rmm::CUDA_ALLOCATION_ALIGNMENT;
   auto const* host = manager->get_memory_spaces_for_tier(Tier::HOST).front();
-  for (auto const& batch : batches) {
-    auto writer = batch->to_mutable();
-    writer.convert_to<cucascade::host_data_representation>(
-      sirius::converter_registry::get(), host, first_stream);
+
+  SECTION("retry on a different GPU stream")
+  {
+    auto run = [&](::cuda::stream_ref stream, std::size_t bytes) {
+      attach(stream, bytes);
+      auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(stream); });
+      input->prepare_for_processing(&space, stream);
+      return partition.execute(*input, stream);
+    };
+    REQUIRE_THROWS_AS(run(first_stream, grant), rmm::out_of_memory);
+    auto const completed = input->get_retry_checkpoint_progress();
+    REQUIRE(completed > 0);
+    REQUIRE(completed < column_count);
+
+    auto const& batches = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
+    REQUIRE(batches.size() == static_cast<std::size_t>(populated) + 2);
+    CHECK(sirius::get_cudf_table_view(*batches[0]).num_columns() == column_count - completed);
+    CHECK(sirius::get_cudf_table_view(*batches[1]).num_columns() == 1);
+    std::size_t prefix = 2;
+    for (auto const& rows : expected) {
+      if (rows.empty()) { continue; }
+      auto const view = sirius::get_cudf_table_view(*batches[prefix++]);
+      CHECK(view.num_columns() == completed);
+      CHECK(static_cast<std::size_t>(view.num_rows()) == rows.size());
+    }
+    for (auto const& batch : batches) {
+      auto writer = batch->to_mutable();
+      writer.convert_to<cucascade::host_data_representation>(
+        sirius::converter_registry::get(), host, first_stream);
+    }
+
+    auto output                = run(retry_stream, ample_bytes);
+    auto const& result         = dynamic_cast<routed_operator_data&>(*output);
+    auto const& output_batches = result.get_data_batches();
+    REQUIRE(output_batches.size() == expected.size());
+    REQUIRE(result.destinations().size() == expected.size());
+    for (std::size_t bucket = 0; bucket < expected.size(); ++bucket) {
+      CHECK(result.destinations()[bucket] == bucket);
+      check_bucket(bucket, sirius::get_cudf_table_view(*output_batches[bucket]));
+    }
   }
 
-  auto output                = run(retry_stream, ample_bytes);
-  auto const& result         = dynamic_cast<routed_operator_data&>(*output);
-  auto const& output_batches = result.get_data_batches();
-  REQUIRE(output_batches.size() == destinations);
-  std::vector<int32_t> keys;
-  for (auto const& batch : output_batches) {
-    auto const view = sirius::get_cudf_table_view(*batch);
-    REQUIRE(view.num_columns() == column_count);
-    if (view.num_rows() == 0) { continue; }
-    auto const actual = copy_column_to_host<int32_t>(view.column(0));
-    auto const tail =
-      copy_column_to_host<int32_t>(view.column(static_cast<cudf::size_type>(column_count - 1)));
-    for (std::size_t i = 0; i < actual.size(); ++i) {
-      CHECK(tail[i] == actual[i] + static_cast<int32_t>((column_count - 1) * row_count));
+  SECTION("executor resubmits a raw HOST checkpoint")
+  {
+    auto const settings = sirius::compression::get_spill_compression_settings();
+    auto const restore_settings =
+      absl::Cleanup([&] { sirius::compression::set_spill_compression_settings(settings); });
+    sirius::compression::set_spill_compression_settings(
+      {.enabled = true, .min_batch_bytes = 0, .encode_reserve_fraction = 0});
+
+    auto const query_id = sirius::make_query_id(0);
+    sirius::exec::query_lifecycle_registry lifecycle;
+    lifecycle.open_query(query_id);
+    auto telemetry = sirius::test::make_test_telemetry_context();
+    auto pipeline  = std::make_shared<sirius::pipeline::sirius_pipeline>(
+      sirius::pipeline::pipeline_build_context{telemetry});
+    sirius::pipeline::sirius_pipeline_build_state pipeline_state;
+    pipeline_state.set_pipeline_source(*pipeline, partition);
+    pipeline_state.add_pipeline_operator(*pipeline, partition);
+    pipeline_state.set_pipeline_sink(*pipeline, &partition, 0);
+    pipeline->set_pipeline_id(0);
+    pipeline->set_query_id(query_id);
+    partition.set_pipeline(pipeline);
+    sirius::pipeline::assign_operator_ids({pipeline});
+
+    shared_data_repository downstream;
+    test_partition_consumer consumer(SiriusPhysicalOperatorType::CONCAT, partition.get_types(), 0);
+    auto downstream_port  = std::make_unique<sirius_physical_operator::port>();
+    downstream_port->type = MemoryBarrierType::FULL;
+    downstream_port->repo = &downstream;
+    consumer.add_port("input", std::move(downstream_port));
+    partition.add_next_port_after_sink({&consumer, "input"});
+    partition.set_fixed_layout(fixed_hash_layout(destinations));
+
+    auto spill_task = [&](std::unique_ptr<gpu_pipeline_task> task) {
+      sirius::exec::multi_index_priority_queue<sirius::parallel::itask> queue(
+        sirius::test::flat_key_extractor());
+      if (!queue.push(std::move(task))) { throw std::logic_error("failed to queue spill task"); }
+      {
+        sirius::convertible_gpu_pipeline_task_provider provider(queue, lifecycle);
+        auto spill = provider.get_next_convertible(&space, false);
+        if (!spill || !spill->convert({host}, retry_stream, *manager, false)) {
+          throw std::logic_error("failed to spill a queued partition task");
+        }
+      }
+      auto queued  = queue.try_pop();
+      auto* result = queued ? dynamic_cast<gpu_pipeline_task*>(queued->get()) : nullptr;
+      if (!result) { throw std::logic_error("spill provider did not return its GPU task"); }
+      (void)queued->release();
+      return std::unique_ptr<gpu_pipeline_task>(result);
+    };
+
+    // The same queue provider compresses an ordinary eligible batch under these settings.
+    std::vector<std::unique_ptr<cudf::column>> control_columns;
+    control_columns.push_back(sirius::test::make_bulk_column(
+      cudf::data_type{cudf::type_id::INT32}, std::vector<int32_t>(8192, 17), {}, first_stream, mr));
+    auto control = sirius::make_data_batch(
+      std::make_unique<cudf::table>(std::move(control_columns)), space, first_stream, {});
+    first_stream.synchronize();
+    REQUIRE(spill_task(sirius::test::make_test_gpu_task(1, {control})));
+    REQUIRE(dynamic_cast<sirius::compressed_host_representation const*>(
+      control->to_read_only().get_data()));
+
+    struct retry_snapshot {
+      std::optional<uint64_t> original_id;
+      std::optional<int> device_id;
+      uint32_t attempts;
+      std::size_t resume_index;
+      std::size_t completed;
+      std::size_t batches;
+      std::size_t published;
+      bool all_raw;
+      sirius::pipeline::reservation_size_info estimate;
+    };
+    std::optional<retry_snapshot> observed;
+    auto const on_retry = [&](std::unique_ptr<gpu_pipeline_task> retry) {
+      retry               = spill_task(std::move(retry));
+      auto const& local   = retry->local_state()->cast<gpu_pipeline_task_local_state>();
+      auto const& data    = dynamic_cast<pipelineable_operator_data const&>(*local._input_data);
+      auto const& batches = data.get_data_batches();
+      auto const all_raw  = std::ranges::all_of(batches, [](auto const& batch) {
+        return dynamic_cast<host_data_representation const*>(batch->to_read_only().get_data()) !=
+               nullptr;
+      });
+      observed.emplace(retry_snapshot{local.original_task_id,
+                                      local.get_preferred_device_id(),
+                                      local.retry_count,
+                                      local._start_operator_index,
+                                      data.get_retry_checkpoint_progress(),
+                                      batches.size(),
+                                      downstream.total_size(),
+                                      all_raw,
+                                      retry->get_estimated_reservation_size_info(&space)});
+      return retry;
+    };
+
+    auto local = std::make_unique<gpu_pipeline_task_local_state>(std::move(input));
+    local->set_preferred_device_id(space.get_device_id());
+    local->update_retry_reservation_floor_after_oom(128, 0, std::nullopt);
+    auto completion = std::make_shared<sirius::pipeline::completion_handler>();
+    auto global     = std::make_shared<gpu_pipeline_task_global_state>(pipeline, telemetry);
+    global->set_completion_handler(completion);
+    auto const available = space.get_available_memory();
+    REQUIRE(available > grant);
+    rmm::device_buffer pressure(available - grant, first_stream, mr);
+    REQUIRE(space.get_available_memory() == grant);
+
+    constexpr uint64_t original_task_id = 42;
+    sirius::creator::task_creator creator(lifecycle, {}, *manager);
+    sirius::pipeline::task_scheduler scheduler(
+      lifecycle, {1, "partition-retry"}, *manager, telemetry);
+    creator.set_task_scheduler(scheduler);
+    scheduler.set_task_creator(creator);
+    bool finished = false;
+    {
+      auto const stop = absl::Cleanup([&] {
+        space.shutdown();
+        scheduler.stop();
+      });
+      scheduler.start();
+      scheduler.schedule(std::make_unique<partition_retry_task>(
+        original_task_id, std::move(local), std::move(global), std::move(pressure), on_retry));
+      auto const deadline = std::chrono::steady_clock::now() + 10s;
+      while (!pipeline->is_pipeline_finished() && !completion->has_error() &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+      }
+      finished = pipeline->is_pipeline_finished();
     }
-    keys.insert(keys.end(), actual.begin(), actual.end());
-  }
-  std::sort(keys.begin(), keys.end());
-  REQUIRE(keys.size() == row_count);
-  for (int32_t i = 0; i < row_count; ++i) {
-    CHECK(keys[static_cast<std::size_t>(i)] == i);
+    lifecycle.quiesce_and_wait_for_submissions(query_id);
+    lifecycle.wait_for_work(query_id);
+    lifecycle.close(query_id);
+    REQUIRE_FALSE(completion->has_error());
+    REQUIRE(finished);
+    REQUIRE(observed);
+    CHECK(observed->original_id == original_task_id);
+    CHECK(observed->device_id == space.get_device_id());
+    CHECK(observed->attempts == 1);
+    CHECK(observed->resume_index == 0);
+    REQUIRE(observed->completed > 0);
+    REQUIRE(observed->completed < column_count);
+    CHECK(observed->batches == static_cast<std::size_t>(populated) + 2);
+    CHECK(observed->published == 0);
+    CHECK(observed->all_raw);
+    auto const remaining       = column_count - observed->completed;
+    auto const populated_count = static_cast<std::size_t>(populated);
+    auto const alignment       = rmm::CUDA_ALLOCATION_ALIGNMENT;
+    // Each small INT32 column is one aligned allocation. Reload the suffix, routing
+    // column and prefixes first. At the processing peak, the last column has allocated
+    // every destination but its source has not yet been freed.
+    auto const reload     = (remaining + 1 + populated_count * observed->completed) * alignment;
+    auto const processing = (remaining * (populated_count - 1) + 1) * alignment;
+    CHECK(observed->estimate.retry_reservation_floor == 0);
+    CHECK(observed->estimate.exact_processing_estimate);
+    CHECK(observed->estimate.bytes_to_materialize_input == reload);
+    CHECK(observed->estimate.peak_memory_estimate == processing);
+    CHECK(observed->estimate.reservation_size == reload + processing);
+    REQUIRE(downstream.total_size() == expected.size());
+    for (std::size_t bucket = 0; bucket < expected.size(); ++bucket) {
+      auto const batches = downstream.get_batch_ids(bucket);
+      REQUIRE(batches.size() == 1);
+      auto output = downstream.pop_data_batch_by_id(batches.front(), bucket);
+      REQUIRE(output);
+      check_bucket(bucket, sirius::get_cudf_table_view(*output));
+    }
   }
 }
 
@@ -1489,9 +1764,9 @@ TEST_CASE("partition sizing counts decoded compressed payload and exact host row
 }
 
 TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an opaque consumer",
-          "[physical_partition][physical_concat]")
+          "[physical_partition][physical_concat][partition_memory]")
 {
-  auto manager = sirius::test::operator_utils::initialize_memory_manager();
+  auto manager = initialize_memory_manager(1, {.per_stream_tracking = false});
   auto* space  = manager->get_memory_space(Tier::GPU, 0);
   REQUIRE(space);
   auto types =
@@ -1524,9 +1799,21 @@ TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an op
   producer->finished = true;
   std::vector<int32_t> rows;
   std::unordered_map<int32_t, std::size_t> destinations;
-  std::size_t tasks = 0;
+  std::size_t tasks             = 0;
+  std::size_t progressive_tasks = 0;
   while (auto input = concat.get_next_task_input_data()) {
-    auto output         = concat.execute(*input, default_stream());
+    auto const progressive = input->processing_peak_memory_estimate(space).has_value();
+    input->prepare_for_processing(space, default_stream());
+    auto output = concat.execute(*input, default_stream());
+    if (progressive) {
+      auto const& sources =
+        dynamic_cast<pipelineable_operator_data const&>(*input).get_data_batches();
+      REQUIRE(sources.size() == 2);
+      for (auto const& source : sources) {
+        CHECK(sirius::get_cudf_table_view(*source).num_columns() == 0);
+      }
+      ++progressive_tasks;
+    }
     auto const& indexed = dynamic_cast<partitioned_operator_data const&>(*output);
     REQUIRE(indexed.get_partition_idx());
     auto const values = copy_column_to_host<int32_t>(
@@ -1542,6 +1829,7 @@ TEST_CASE("fixed hash routing and concat-all assemble fragmented input for an op
   std::sort(rows.begin(), rows.end());
   CHECK(rows == std::vector<int32_t>{1, 1, 1, 2, 2, 3});
   CHECK(tasks == 4);
+  CHECK(progressive_tasks > 0);
   CHECK(consumer_repo.num_partitions() == 4);
   CHECK(consumer_repo.total_size() == 4);
 }

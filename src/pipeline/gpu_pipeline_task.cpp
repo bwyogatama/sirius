@@ -593,8 +593,7 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
       size_t reservation_bytes =
         _local_state->cast<gpu_pipeline_task_local_state>().get_reservation_bytes();
       auto const live_allocated_bytes = _allocator ? _allocator->get_allocated_bytes(stream) : 0;
-      if (local_state.get_reservation_size_info()->exact_processing_estimate &&
-          operator_input_output_data->get_retry_checkpoint_progress() > checkpoint_progress) {
+      if (operator_input_output_data->get_retry_checkpoint_progress() > checkpoint_progress) {
         // The next estimate covers the saved checkpoint's remaining work.
         local_state.clear_retry_reservation_floor();
       } else {
@@ -639,6 +638,9 @@ std::unique_ptr<op::operator_data> gpu_pipeline_task::compute_task(::cuda::strea
     } catch (const thrust::system_error& cuda_err) {
       auto err = static_cast<cudaError_t>(cuda_err.code().value());
       if (is_retryable_launch_error(err)) {
+        if (operator_input_output_data->get_retry_checkpoint_progress() > checkpoint_progress) {
+          local_state.clear_retry_reservation_floor();
+        }
         SIRIUS_LOG_WARN(
           "Pipeline {}: CUDA launch error [{}] {} at operator {} (id={}, index {}/{}), "
           "rescheduling task {}",
@@ -1020,14 +1022,13 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   if (auto* pd = dynamic_cast<const op::pipelineable_operator_data*>(ls._input_data.get())) {
     num_batches = pd->get_data_batches().size();
   }
-  const op::input_stats stats{
-    .num_batches                  = num_batches,
-    .bytes                        = input_basis,
-    .type                         = input_type,
-    .resident                     = input_resident,
-    .working_set_bytes            = working_set_bytes,
-    .needs_carrier_conversion     = input_needs_scan_carrier_conversion,
-    .conversion_destination_bytes = input_scan_conversion_destination_bytes};
+  op::input_stats stats{.num_batches                  = num_batches,
+                        .bytes                        = input_basis,
+                        .type                         = input_type,
+                        .resident                     = input_resident,
+                        .working_set_bytes            = working_set_bytes,
+                        .needs_carrier_conversion     = input_needs_scan_carrier_conversion,
+                        .conversion_destination_bytes = input_scan_conversion_destination_bytes};
 
   pipeline::reservation_size_info info;
   info.input_basis                = input_basis;
@@ -1056,7 +1057,27 @@ pipeline::reservation_size_info gpu_pipeline_task::get_estimated_reservation_siz
   } else {
     std::size_t max_estimate = 0;
     if (auto* pipeline = gs.get_pipeline()) {
-      for (auto& op_ref : pipeline->get_operators()) {
+      auto const& operators      = pipeline->get_operators();
+      auto const needs_row_count = std::ranges::any_of(operators, [](auto const& ref) {
+        using type      = op::SiriusPhysicalOperatorType;
+        auto const kind = ref.get().type;
+        return kind == type::PARTITION || kind == type::STREAMING_SINK ||
+               kind == type::EXCHANGE_SINK;
+      });
+      if (auto const* batches =
+            dynamic_cast<const op::pipelineable_operator_data*>(ls._input_data.get());
+          needs_row_count && batches != nullptr) {
+        stats.rows = 0;
+        for (auto const& batch : batches->get_read_only_batches()) {
+          auto const rows = sirius::representation_num_rows(batch.get_data());
+          if (!rows) {
+            stats.rows.reset();
+            break;
+          }
+          stats.rows = memory::saturating_add(*stats.rows, *rows);
+        }
+      }
+      for (auto& op_ref : operators) {
         max_estimate = std::max(max_estimate, op_ref.get().no_history_peak_memory_estimate(stats));
       }
     }

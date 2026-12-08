@@ -20,6 +20,7 @@
 #include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "operator/operator_type_traits.hpp"
+#include "operator_test_utils.hpp"
 #include "scan/test_utils.hpp"
 #include "utils/cudf_column_builders.hpp"
 #include "utils/data_utils.hpp"
@@ -27,6 +28,7 @@
 
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/partitioning.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 
 #include <rmm/cuda_stream.hpp>
@@ -34,6 +36,7 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <map>
+#include <set>
 
 using namespace sirius;
 using namespace cucascade;
@@ -288,18 +291,19 @@ TEST_CASE("Hash partition of a batch with no rows", "[operator][hash_partition]"
 TEST_CASE("Direct hash gather matches cuDF buckets after mixed and dictionary key preparation",
           "[operator][hash_partition][partition_memory]")
 {
+  using sirius::test::operator_utils::copy_column_to_host;
+  using sirius::test::operator_utils::copy_validity_to_host;
+
   auto& space = *get_shared_mem_space();
   rmm::cuda_stream const stream;
   auto const mr = space.get_default_allocator();
-  auto integer  = sirius::test::make_bulk_column(cudf::data_type{cudf::type_id::INT32},
-                                                std::vector<std::int32_t>{3, 3, 8, 3, 3, 9, 8, 9},
-                                                 {true, false, true, true, false, true, true, true},
-                                                stream,
-                                                mr);
-  auto strings = sirius::test::make_bulk_strings({"fox", "owl", "owl", "fox", "owl", "", "fox", ""},
-                                                 {true, true, true, true, false, true, true, true},
-                                                 stream,
-                                                 mr);
+  std::vector<std::int32_t> const integer_values{3, 3, 8, 3, 3, 9, 8, 9};
+  std::vector<bool> const integer_validity{true, false, true, true, false, true, true, true};
+  std::vector<std::string> const string_values{"fox", "owl", "owl", "fox", "owl", "", "fox", ""};
+  std::vector<bool> const string_validity{true, true, true, true, false, true, true, true};
+  auto integer = sirius::test::make_bulk_column(
+    cudf::data_type{cudf::type_id::INT32}, integer_values, integer_validity, stream, mr);
+  auto strings = sirius::test::make_bulk_strings(string_values, string_validity, stream, mr);
   auto dictionary =
     cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
   auto payload = sirius::test::make_bulk_column(cudf::data_type{cudf::type_id::INT32},
@@ -344,17 +348,36 @@ TEST_CASE("Direct hash gather matches cuDF buckets after mixed and dictionary ke
   stream.synchronize();
   REQUIRE(outputs.size() == expected.size());
   for (std::size_t p = 0; p < outputs.size(); ++p) {
+    CAPTURE(p);
     auto const output = sirius::get_cudf_table_view(*outputs[p]);
-    CHECK(output.column(0).type().id() == cudf::type_id::INT32);
-    CHECK(output.column(1).type().id() == cudf::type_id::STRING);
+    REQUIRE(output.num_columns() == 3);
+    REQUIRE(output.column(0).type().id() == cudf::type_id::INT32);
+    REQUIRE(output.column(1).type().id() == cudf::type_id::STRING);
+    REQUIRE(output.column(2).type().id() == cudf::type_id::INT32);
     REQUIRE(output.num_rows() == expected[p].size());
     if (output.num_rows() == 0) { continue; }
-    std::vector<std::vector<int64_t>> actual_rows;
-    std::vector<std::vector<int64_t>> expected_rows;
-    copy_data_to_host_by_rows(cudf::table_view({output.column(2)}), actual_rows);
-    copy_data_to_host_by_rows(cudf::table_view({expected[p]}), expected_rows);
-    CHECK(std::multiset(actual_rows.begin(), actual_rows.end()) ==
-          std::multiset(expected_rows.begin(), expected_rows.end()));
+    auto const row_ids      = copy_column_to_host<std::int32_t>(output.column(2));
+    auto const expected_ids = copy_column_to_host<std::int32_t>(expected[p]);
+    CHECK(std::multiset(row_ids.begin(), row_ids.end()) ==
+          std::multiset(expected_ids.begin(), expected_ids.end()));
+
+    auto const actual_integers         = copy_column_to_host<std::int32_t>(output.column(0));
+    auto const actual_integer_validity = copy_validity_to_host(output.column(0));
+    auto const actual_string_validity  = copy_validity_to_host(output.column(1));
+    auto const strings_view            = cudf::strings_column_view(output.column(1));
+    auto const actual_strings          = strings_view.chars_size(stream) == 0
+                                           ? std::vector<std::string>(row_ids.size())
+                                           : copy_column_to_host<std::string>(output.column(1));
+    for (std::size_t i = 0; i < row_ids.size(); ++i) {
+      CAPTURE(i);
+      REQUIRE(row_ids[i] >= 0);
+      auto const id = static_cast<std::size_t>(row_ids[i]);
+      REQUIRE(id < integer_values.size());
+      CHECK(actual_integer_validity[i] == integer_validity[id]);
+      CHECK(actual_string_validity[i] == string_validity[id]);
+      if (integer_validity[id]) { CHECK(actual_integers[i] == integer_values[id]); }
+      if (string_validity[id]) { CHECK(actual_strings[i] == string_values[id]); }
+    }
   }
 }
 

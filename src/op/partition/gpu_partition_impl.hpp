@@ -37,6 +37,12 @@ class telemetry_context;
 
 namespace op {
 
+/// Include the known row-routing and separately allocated destination buffers in a cold guess.
+[[nodiscard]] std::size_t hash_partition_memory_estimate(std::size_t bytes,
+                                                         std::size_t rows,
+                                                         std::size_t partitions,
+                                                         std::size_t columns);
+
 /// Owning row permutation and the host offsets of each destination, including the final end.
 struct hash_partition_routing {
   std::unique_ptr<cudf::column> row_order;
@@ -60,7 +66,8 @@ struct hash_partition_routing {
   std::vector<cudf::size_type> const& offsets,
   ::cuda::stream_ref stream);
 
-/// Gather a fixed-width or string column directly into its destination allocations.
+/// Gather a cuDF-supported column into one owning column per borrowed map, including empty maps.
+/// Every map index must be nonnegative and within the source column's row range.
 [[nodiscard]] std::vector<std::unique_ptr<cudf::column>> gather_hash_partition_column(
   cudf::column_view const& source,
   std::vector<cudf::column_view> const& maps,

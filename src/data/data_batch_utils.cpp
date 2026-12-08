@@ -41,6 +41,18 @@ std::optional<std::size_t> first_column_rows(
   return static_cast<std::size_t>(columns.front().num_rows);
 }
 
+bool supports_compact_batch(cudf::table_view const& view, cucascade::memory::memory_space& space)
+{
+  using manager = memory::sirius_memory_reservation_manager;
+  return view.num_rows() != 0 && view.num_columns() != 0 &&
+         manager::gpu_allocation_tracking_scope(space) ==
+           manager::allocation_tracking_scope::PER_THREAD &&
+         std::all_of(view.begin(), view.end(), [](auto const& column) {
+           return (cudf::is_fixed_width(column.type()) && column.num_children() == 0) ||
+                  column.type().id() == cudf::type_id::STRING;
+         });
+}
+
 }  // namespace
 
 gpu_table_checkpoint::gpu_table_checkpoint(cucascade::memory::memory_space& space)
@@ -51,14 +63,19 @@ gpu_table_checkpoint::gpu_table_checkpoint(cucascade::memory::memory_space& spac
     std::move(owned), space, ::cuda::stream_ref{cudaStream_t{nullptr}});
 }
 
-void gpu_table_checkpoint::install(cucascade::mutable_data_batch& owner,
-                                   std::vector<std::unique_ptr<cudf::column>> columns)
+void gpu_table_checkpoint::fill(std::vector<std::unique_ptr<cudf::column>> columns)
 {
   // The vector owns validated, equal-length columns. The cuDF table takes its storage and
   // moving the table into the reserved shell does not allocate.
   cudf::table complete(std::move(columns));
   std::destroy_at(table);
   std::construct_at(table, std::move(complete));
+}
+
+void gpu_table_checkpoint::install(cucascade::mutable_data_batch& owner,
+                                   std::vector<std::unique_ptr<cudf::column>> columns)
+{
+  fill(std::move(columns));
   owner.set_data(std::move(representation));
 }
 
@@ -68,15 +85,7 @@ std::shared_ptr<cucascade::data_batch> make_compact_data_batch(
   ::cuda::stream_ref stream,
   telemetry::batch_telemetry_info const& telemetry)
 {
-  auto const view = table->view();
-  using manager   = memory::sirius_memory_reservation_manager;
-  if (view.num_rows() == 0 || view.num_columns() == 0 ||
-      manager::gpu_allocation_tracking_scope(space) !=
-        manager::allocation_tracking_scope::PER_THREAD ||
-      !std::all_of(view.begin(), view.end(), [](auto const& column) {
-        return (cudf::is_fixed_width(column.type()) && column.num_children() == 0) ||
-               column.type().id() == cudf::type_id::STRING;
-      })) {
+  if (!supports_compact_batch(table->view(), space)) {
     return make_data_batch(std::move(table), space, stream, telemetry);
   }
   auto representation =
@@ -92,14 +101,7 @@ std::shared_ptr<cucascade::data_batch> copy_partition_data_batch(
   ::cuda::stream_ref stream,
   telemetry::batch_telemetry_info const& telemetry)
 {
-  using manager = memory::sirius_memory_reservation_manager;
-  if (view.num_rows() == 0 || view.num_columns() == 0 ||
-      manager::gpu_allocation_tracking_scope(space) !=
-        manager::allocation_tracking_scope::PER_THREAD ||
-      !std::all_of(view.begin(), view.end(), [](auto const& column) {
-        return (cudf::is_fixed_width(column.type()) && column.num_children() == 0) ||
-               column.type().id() == cudf::type_id::STRING;
-      })) {
+  if (!supports_compact_batch(view, space)) {
     return make_data_batch(
       std::make_unique<cudf::table>(view, stream, space.get_default_allocator()),
       space,

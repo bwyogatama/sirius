@@ -259,7 +259,8 @@ class operator_data {
     return std::nullopt;
   }
 
-  /// Progress saved in this input for retry. Read before compute and again after an OOM.
+  /// Progress saved in this input for retry. An increase means the payload supplies a new
+  /// processing estimate for the remaining checkpoint work, on the same target.
   [[nodiscard]] virtual std::size_t get_retry_checkpoint_progress() const noexcept { return 0; }
 
   /**
@@ -580,6 +581,8 @@ struct input_stats {
   /// scan_operator_input::conversion_destination_bytes). Zero means unknown; the scan estimate
   /// then keeps its conservative maximum-expansion bound.
   std::size_t conversion_destination_bytes = 0;
+  /// Row count obtained from input metadata when the cold-start hash routing model needs it.
+  std::optional<std::size_t> rows = std::nullopt;
 };
 
 //! sirius_physical_operator is the base class of the physical operators present in the
