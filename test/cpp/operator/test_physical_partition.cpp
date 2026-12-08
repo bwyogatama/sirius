@@ -15,9 +15,12 @@
  */
 
 #include "compression/compressed_representation.hpp"
+#include "data/sirius_converter_registry.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "helper/type_conversions.hpp"
 #include "late_mat/column_origin.hpp"
 #include "late_mat/defer_directive.hpp"
+#include "op/partition/gpu_partition_impl.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "operator/aggregate/aggregate_test_utils.hpp"
@@ -27,12 +30,18 @@
 #include "partitioned_join_test_utils.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "planner/late_mat_plan_pass.hpp"
+#include "utils/cudf_column_builders.hpp"
 #include "utils/data_utils.hpp"
 #include "utils/test_physical_operator.hpp"
 
+#include <rmm/aligned.hpp>
+#include <rmm/cuda_device.hpp>
+#include <rmm/cuda_stream.hpp>
 #include <rmm/error.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <catch.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <op/dynamic_filter/dynamic_filter_replica_reservation.hpp>
 #include <op/dynamic_filter/dynamic_filter_stats.hpp>
 #include <op/dynamic_filter/sirius_dynamic_filter.hpp>
@@ -101,6 +110,112 @@ TEST_CASE("sirius_physical_partition barrier hook preserves build and right-fami
 
   auto right = make_partitioned_join({.join_type = duckdb::JoinType::RIGHT});
   CHECK(right.probe_partition->input_barrier_for(projection) == MemoryBarrierType::FULL);
+}
+
+TEST_CASE("Hash PARTITION resumes completed columns after spilling its routing and partial tables",
+          "[physical_partition][partition_memory]")
+{
+  auto manager    = initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto& space     = *manager->get_memory_space(Tier::GPU, 0);
+  auto* allocator = space.get_memory_resource_of<Tier::GPU>();
+  rmm::cuda_set_device_raii const device{rmm::cuda_device_id{space.get_device_id()}};
+  rmm::cuda_stream const first_stream;
+  rmm::cuda_stream const retry_stream;
+  auto const mr                      = space.get_default_allocator();
+  constexpr int row_count            = 32;
+  constexpr std::size_t column_count = 160;
+  constexpr int destinations         = 4;
+  constexpr std::size_t ample_bytes  = 8 * mib;
+
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  std::vector<int32_t> values(row_count);
+  for (std::size_t c = 0; c < column_count; ++c) {
+    std::iota(values.begin(), values.end(), static_cast<int32_t>(c * row_count));
+    columns.push_back(sirius::test::make_bulk_column(
+      cudf::data_type{cudf::type_id::INT32}, values, {}, first_stream, mr));
+  }
+  auto source = std::make_unique<cudf::table>(std::move(columns));
+
+  auto attach = [&](::cuda::stream_ref stream, std::size_t bytes) {
+    auto reservation = space.make_reservation_or_null(bytes);
+    REQUIRE(reservation);
+    REQUIRE(allocator->attach_reservation_to_tracker(
+      stream, std::move(reservation), std::make_unique<fail_reservation_limit_policy>()));
+  };
+
+  std::size_t routing_peak = 0;
+  {
+    attach(first_stream, ample_bytes);
+    auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(first_stream); });
+    auto routing     = make_hash_partition_routing(
+      source->view(), {0}, {}, destinations, cudf::DEFAULT_HASH_SEED, false, first_stream, mr);
+    routing_peak = allocator->get_peak_allocated_bytes(first_stream);
+    REQUIRE(routing.offsets.size() == destinations + 1);
+  }
+
+  sirius_physical_partition partition(
+    duckdb::vector<sirius::logical_type>(column_count, sirius::from_duckdb(LogicalType::INTEGER)),
+    row_count,
+    partition_spec{{0}});
+  partition.set_fixed_layout(fixed_hash_layout(destinations));
+  shared_data_repository repo;
+  auto port  = std::make_unique<sirius_physical_operator::port>();
+  port->repo = &repo;
+  partition.add_port("default", std::move(port));
+  partition.push_data_batch(
+    "default", sirius::make_compact_data_batch(std::move(source), space, first_stream, {}));
+  auto input = partition.get_next_task_input_data();
+  REQUIRE(input);
+  CHECK(input->get_preferred_device_id() == space.get_device_id());
+  CHECK(input->exclude_from_memory_history());
+
+  auto run = [&](::cuda::stream_ref stream, std::size_t bytes) {
+    attach(stream, bytes);
+    auto const reset = absl::Cleanup([&] { allocator->reset_stream_reservation(stream); });
+    input->prepare_for_processing(&space, stream);
+    return partition.execute(*input, stream);
+  };
+  // Every populated destination's allocation is rounded separately. Many such narrow columns
+  // fit after routing, then the destination buffers accumulate faster than the source frees.
+  REQUIRE_THROWS_AS(run(first_stream, routing_peak + 16 * rmm::CUDA_ALLOCATION_ALIGNMENT),
+                    rmm::out_of_memory);
+  auto const completed = input->get_retry_checkpoint_progress();
+  REQUIRE(completed > 0);
+  REQUIRE(completed < column_count);
+
+  auto const& batches = dynamic_cast<pipelineable_operator_data&>(*input).get_data_batches();
+  REQUIRE(batches.size() > 2);
+  CHECK(sirius::get_cudf_table_view(*batches[0]).num_columns() == column_count - completed);
+  CHECK(sirius::get_cudf_table_view(*batches[1]).num_columns() == 1);
+  auto const* host = manager->get_memory_spaces_for_tier(Tier::HOST).front();
+  for (auto const& batch : batches) {
+    auto writer = batch->to_mutable();
+    writer.convert_to<cucascade::host_data_representation>(
+      sirius::converter_registry::get(), host, first_stream);
+  }
+
+  auto output                = run(retry_stream, ample_bytes);
+  auto const& result         = dynamic_cast<routed_operator_data&>(*output);
+  auto const& output_batches = result.get_data_batches();
+  REQUIRE(output_batches.size() == destinations);
+  std::vector<int32_t> keys;
+  for (auto const& batch : output_batches) {
+    auto const view = sirius::get_cudf_table_view(*batch);
+    REQUIRE(view.num_columns() == column_count);
+    if (view.num_rows() == 0) { continue; }
+    auto const actual = copy_column_to_host<int32_t>(view.column(0));
+    auto const tail =
+      copy_column_to_host<int32_t>(view.column(static_cast<cudf::size_type>(column_count - 1)));
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+      CHECK(tail[i] == actual[i] + static_cast<int32_t>((column_count - 1) * row_count));
+    }
+    keys.insert(keys.end(), actual.begin(), actual.end());
+  }
+  std::sort(keys.begin(), keys.end());
+  REQUIRE(keys.size() == row_count);
+  for (int32_t i = 0; i < row_count; ++i) {
+    CHECK(keys[static_cast<std::size_t>(i)] == i);
+  }
 }
 
 TEMPLATE_TEST_CASE("sirius_physical_partition partitions data_batch with single partition key",

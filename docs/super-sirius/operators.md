@@ -233,9 +233,9 @@ Key design facts:
   N outputs: output 0 gets the original handle, outputs 1..N−1 get independent `clone()`s with
   fresh `batch_id`s. Each destination has its own `exec::batch_stream` and EOS reaches all of them
   on a single `on_finalize_operator()` call. When N = 1 the spec is ignored and a native push
-  bypasses routing entirely. `no_history_peak_memory_estimate()` stays 0 for N = 1 and becomes 2×
-  the input for N > 1: hash_partition holds a reordered copy + slices; broadcast holds the
-  original + N−1 clones simultaneously.
+  bypasses routing entirely. For multiple destinations the hash reservation allows twice the input
+  size for routing, destination buffers, and gather workspace. Broadcast holds the original and
+  N−1 clones simultaneously.
 
 ### `sirius_physical_dummy_scan` — `DUMMY_SCAN`
 **File:** `src/op/sirius_physical_dummy_scan.hpp`
@@ -636,6 +636,27 @@ Complex join keys are materialized into columns before this description is const
   [data management](data-management.md#runtime-data-size-estimation).
 - **Dynamic filters:** a hash-join build-input observer records arrivals, certifies before claims,
   contributes before scatter, publishes after successful scatter, and closes on finalization.
+- **Column gathers.** Hash routing computes one row permutation and the destination offsets
+  from the prepared keys. Each column gathers directly into the destination tables, with one
+  task-stream gather per nonempty destination. Key casts only affect routing. Dictionary
+  keys and costly dictionary payloads retain the existing decoded string output.
+- **Owned-source release.** A standalone PARTITION can release each fixed-width source column
+  once every destination has gathered it. The batch must be exclusively claimed, compact,
+  and allocated through the same GPU space's CUDA async pool with per-thread tracking. A
+  filter whose evaluator uses that allocator can supply such a batch. Other inputs still
+  gather directly while holding their source. A build-input observer needs the original
+  batch throughout its contribution and publication, so its task uses the shared read path.
+- **Retry.** An allocation failure rolls back the destination columns for the current source
+  column. The unconsumed source, routing permutation, and completed destination prefixes can
+  spill as raw batches and resume on the original GPU. Empty destinations need no checkpoint
+  batch. The task publishes the destinations after their tables are complete.
+- **Allocation trace.** `hash_partition::key_preparation`, `hash_partition::routing`,
+  `hash_partition::stable_routing`, `hash_partition::stable_offsets`, and
+  `hash_partition::gather_column` mark phases. Trace logs report key casts and dictionary
+  decoding, the retained permutation and offsets, plus destination and temporary gather
+  bytes. The unordered routing range includes cuDF's histogram and scan scratch. The
+  cold-start reservation continues to use the two-times-input allowance pending GPU
+  allocation measurements across narrow rows, skew, and multiple destinations.
 
 ### `sirius_physical_build_filter` — `BUILD_FILTER`
 **File:** `src/op/dynamic_filter/sirius_physical_build_filter.hpp`
@@ -664,7 +685,7 @@ partitioned task and executor OOM path.
 A group of multiple exclusively owned hash-PARTITION batches can concatenate one column
 at a time. The inputs must be resident in the same target GPU space, with matching fixed-width
 or string types, recorded writers, and no port materialization directive. The partition
-producer's deep copy establishes buffer allocator ownership and compact, zero-based string
+producer's gather establishes buffer allocator ownership and compact, zero-based string
 storage. This path requires per-thread reservation tracking and a CUDA async pool. Groups
 that include nested or dictionary columns use whole-table concatenation.
 

@@ -43,6 +43,49 @@ std::optional<std::size_t> first_column_rows(
 
 }  // namespace
 
+gpu_table_checkpoint::gpu_table_checkpoint(cucascade::memory::memory_space& space)
+{
+  auto owned     = std::make_unique<cudf::table>();
+  table          = owned.get();
+  representation = std::make_unique<cucascade::gpu_table_representation>(
+    std::move(owned), space, ::cuda::stream_ref{cudaStream_t{nullptr}});
+}
+
+void gpu_table_checkpoint::install(cucascade::mutable_data_batch& owner,
+                                   std::vector<std::unique_ptr<cudf::column>> columns)
+{
+  // The vector owns validated, equal-length columns. The cuDF table takes its storage and
+  // moving the table into the reserved shell does not allocate.
+  cudf::table complete(std::move(columns));
+  std::destroy_at(table);
+  std::construct_at(table, std::move(complete));
+  owner.set_data(std::move(representation));
+}
+
+std::shared_ptr<cucascade::data_batch> make_compact_data_batch(
+  std::unique_ptr<cudf::table> table,
+  cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry)
+{
+  auto const view = table->view();
+  using manager   = memory::sirius_memory_reservation_manager;
+  if (view.num_rows() == 0 || view.num_columns() == 0 ||
+      manager::gpu_allocation_tracking_scope(space) !=
+        manager::allocation_tracking_scope::PER_THREAD ||
+      !std::all_of(view.begin(), view.end(), [](auto const& column) {
+        return (cudf::is_fixed_width(column.type()) && column.num_children() == 0) ||
+               column.type().id() == cudf::type_id::STRING;
+      })) {
+    return make_data_batch(std::move(table), space, stream, telemetry);
+  }
+  auto representation =
+    cucascade::gpu_table_representation::adopt_compact_written_on(std::move(table), space, stream);
+  auto const id = get_next_batch_id();
+  return cucascade::data_batch::make(
+    id, std::move(representation), telemetry::quent_data_batch_probe::create(telemetry, id));
+}
+
 std::shared_ptr<cucascade::data_batch> copy_partition_data_batch(
   cudf::table_view const& view,
   cucascade::memory::memory_space& space,

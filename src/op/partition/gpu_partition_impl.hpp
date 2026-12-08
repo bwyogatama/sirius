@@ -18,6 +18,7 @@
 
 #include "telemetry/data_batch_probe.hpp"
 
+#include <cudf/column/column.hpp>
 #include <cudf/cudf_utils.hpp>
 #include <cudf/hashing.hpp>
 
@@ -35,6 +36,36 @@ class telemetry_context;
 }  // namespace telemetry
 
 namespace op {
+
+/// Owning row permutation and the host offsets of each destination, including the final end.
+struct hash_partition_routing {
+  std::unique_ptr<cudf::column> row_order;
+  std::vector<cudf::size_type> offsets;
+};
+
+/// Compute the permutation from hash keys only. Casts and dictionary decodes are temporary.
+[[nodiscard]] hash_partition_routing make_hash_partition_routing(
+  cudf::table_view const& input,
+  std::vector<int> const& key_indices,
+  std::vector<cudf::data_type> const& key_cast_types,
+  int num_partitions,
+  uint32_t seed,
+  bool preserve_input_order,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
+
+/// One view per destination in the row permutation.
+[[nodiscard]] std::vector<cudf::column_view> hash_partition_maps(
+  cudf::column_view const& row_order,
+  std::vector<cudf::size_type> const& offsets,
+  ::cuda::stream_ref stream);
+
+/// Gather a fixed-width or string column directly into its destination allocations.
+[[nodiscard]] std::vector<std::unique_ptr<cudf::column>> gather_hash_partition_column(
+  cudf::column_view const& source,
+  std::vector<cudf::column_view> const& maps,
+  ::cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr);
 
 /**
  * @brief Functionalities for partitioning the input data batch into multiple output batches.

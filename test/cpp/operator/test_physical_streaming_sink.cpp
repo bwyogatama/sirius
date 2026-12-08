@@ -683,8 +683,8 @@ TEST_CASE("streaming_sink PART-6: a single destination bypasses partitioning", "
   REQUIRE((*pulled)->get_batch_id() == batch_id);
   REQUIRE(op.drained());
 
-  // Nothing is allocated on this path. A partitioned sink instead pays for the reordered table
-  // and the per-partition copies, which hash_partition() holds at the same time.
+  // Nothing is allocated on this path. The hash sink keeps a conservative cold-start allowance
+  // for routing, destination buffers, and gather workspace.
   input_stats stats;
   stats.bytes       = 4096;
   stats.num_batches = 1;

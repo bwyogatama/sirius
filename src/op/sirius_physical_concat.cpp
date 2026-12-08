@@ -281,7 +281,8 @@ std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> 
     auto owner = batch->try_to_read_only();
     if (!owner || batch.use_count() != 2) { return std::nullopt; }
     auto const* gpu = dynamic_cast<gpu_table_representation const*>(owner->get_data());
-    if (!gpu || !gpu->owns_default_allocator_copy() || gpu->get_writer_event() == nullptr) {
+    if (!gpu || !gpu->owns_compact_default_allocator_table() ||
+        gpu->get_writer_event() == nullptr) {
       return std::nullopt;
     }
     auto const* current_space = owner->get_memory_space();
@@ -314,7 +315,7 @@ std::optional<concat_layout> inspect_owned_concat_inputs(std::vector<batch_ptr> 
       auto const buffers     = owned_column_buffers(column, 0);
       auto const overhead    = buffers.offsets + buffers.mask;
       if (!owned_bytes || *owned_bytes < overhead) { return std::nullopt; }
-      // PARTITION's cuDF deep copies own compact, zero-based columns. Subtract the offsets
+      // PARTITION's gathers own compact, zero-based columns. Subtract the offsets
       // and mask from cuDF's total to read exact string bytes without touching device data.
       auto const data_bytes = *owned_bytes - overhead;
       if (!is_string(spec.type) &&
@@ -462,31 +463,6 @@ std::unique_ptr<cudf::column> concatenate_column(concat_column const& spec,
     spec.type, rows, std::move(data), std::move(mask), spec.null_count);
 }
 
-// Allocate the representation and table shell before releasing any inputs. Fill it only
-// after the stream completes. Only a suffix saved for retry needs a new writer event.
-struct concat_checkpoint_table {
-  explicit concat_checkpoint_table(memory_space& space)
-  {
-    auto owned     = std::make_unique<cudf::table>();
-    table          = owned.get();
-    representation = std::make_unique<gpu_table_representation>(
-      std::move(owned), space, ::cuda::stream_ref{cudaStream_t{nullptr}});
-  }
-
-  void install(cucascade::mutable_data_batch& owner, columns data)
-  {
-    // The vector already owns every validated, equal-length column. cuDF's owning-table
-    // constructor takes the vector's storage, and the move into the preallocated shell is noexcept.
-    cudf::table complete(std::move(data));
-    std::destroy_at(table);
-    std::construct_at(table, std::move(complete));
-    owner.set_data(std::move(representation));
-  }
-
-  cudf::table* table;
-  std::unique_ptr<gpu_table_representation> representation;
-};
-
 batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
                                            telemetry::batch_telemetry_info const& telemetry) const
 {
@@ -514,16 +490,16 @@ batch_ptr column_concat_input::concatenate(::cuda::stream_ref stream,
 
   // Prepare checkpoint storage before taking the tables. Install the first retry slot
   // only after reaching a useful checkpoint.
-  std::vector<concat_checkpoint_table> suffix_checkpoints;
+  std::vector<gpu_table_checkpoint> suffix_checkpoints;
   suffix_checkpoints.reserve(source_count);
   for (std::size_t b = 0; b < source_count; ++b) {
     suffix_checkpoints.emplace_back(space);
   }
-  concat_checkpoint_table prefix_checkpoint(space);
+  gpu_table_checkpoint prefix_checkpoint(space);
   prefix_checkpoint.representation->record_writer_event(stream);
   batch_ptr prefix_batch;
   if (start == 0) {
-    reserve_retry_batch();
+    reserve_retry_batches(1);
     auto empty = std::make_unique<gpu_table_representation>(
       std::make_unique<cudf::table>(), space, ::cuda::stream_ref{cudaStream_t{nullptr}});
     auto const id = get_next_batch_id();

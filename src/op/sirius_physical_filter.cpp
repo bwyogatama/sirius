@@ -60,9 +60,10 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
   const auto& input         = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
+  auto const allocator      = cudf::get_current_device_resource_ref();
   auto const make_evaluator = [&](auto predicate) {
     return sirius::expression_evaluator(predicate,
-                                        cudf::get_current_device_resource_ref(),
+                                        allocator,
                                         stream,
                                         expression_policy(),
                                         expression_evaluator::default_min_ast_size,
@@ -91,8 +92,15 @@ std::unique_ptr<operator_data> sirius_physical_filter::execute(const operator_da
         }
       },
       output_columns);
-    output_batches.push_back(sirius::make_data_batch(
-      std::move(filtered_table), *batch.get_memory_space(), stream, batch_telemetry()));
+    // INVARIANT: gpu_pipeline_task::execute prepares the batch on its reservation space.
+    auto& space = *batch.get_memory_space();
+    // Both evaluator implementations gather into fresh buffers (or deep-copy all rows).
+    // Only pass on their allocator provenance when the batch space supplied that resource.
+    output_batches.push_back(
+      allocator == space.get_default_allocator()
+        ? sirius::make_compact_data_batch(
+            std::move(filtered_table), space, stream, batch_telemetry())
+        : sirius::make_data_batch(std::move(filtered_table), space, stream, batch_telemetry()));
   }
   return std::make_unique<pipelineable_operator_data>(output_batches, input.get_position());
 }

@@ -227,6 +227,25 @@ inline std::shared_ptr<cucascade::data_batch> make_data_batch(
     telemetry::quent_data_batch_probe::create(telemetry_info, batch_id));
 }
 
+/// Adopt a compact owning table produced with the space's default allocator and record its
+/// writer. Only mark tables whose fixed-width and string allocations can be consumed by column.
+[[nodiscard]] std::shared_ptr<cucascade::data_batch> make_compact_data_batch(
+  std::unique_ptr<cudf::table> table,
+  cucascade::memory::memory_space& space,
+  ::cuda::stream_ref stream,
+  telemetry::batch_telemetry_info const& telemetry);
+
+/// Prepare storage for replacing a released table without a host allocation at checkpoint time.
+struct gpu_table_checkpoint {
+  explicit gpu_table_checkpoint(cucascade::memory::memory_space& space);
+
+  void install(cucascade::mutable_data_batch& owner,
+               std::vector<std::unique_ptr<cudf::column>> columns);
+
+  cudf::table* table;
+  std::unique_ptr<cucascade::gpu_table_representation> representation;
+};
+
 /// Deep-copy partition data with the space allocator. For nonempty fixed-width and string
 /// tables in a space that tracks allocations per thread, record that the representation owns
 /// the copied buffers. The record applies to this representation and is independent of telemetry.

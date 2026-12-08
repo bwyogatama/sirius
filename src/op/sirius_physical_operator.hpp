@@ -430,7 +430,10 @@ class pipelineable_operator_data : public operator_data {
 
  protected:
   /// Ensure publishing a new retry batch cannot reallocate the payload's batch slots.
-  void reserve_retry_batch() const { _data_batches.reserve(_data_batches.size() + 1); }
+  void reserve_retry_batches(std::size_t additional) const
+  {
+    _data_batches.reserve(_data_batches.size() + additional);
+  }
 
   /// Add spillable state for an operator retry. Only the running task may call this, after
   /// releasing all prepared locks. The next attempt acquires locks for the new batch as usual.

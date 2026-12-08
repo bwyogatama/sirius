@@ -21,8 +21,15 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "operator/operator_type_traits.hpp"
 #include "scan/test_utils.hpp"
+#include "utils/cudf_column_builders.hpp"
 #include "utils/data_utils.hpp"
 #include "utils/utils.hpp"
+
+#include <cudf/dictionary/encode.hpp>
+#include <cudf/partitioning.hpp>
+#include <cudf/unary.hpp>
+
+#include <rmm/cuda_stream.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
 
@@ -275,6 +282,79 @@ TEST_CASE("Hash partition of a batch with no rows", "[operator][hash_partition]"
   REQUIRE(partitions.size() == 3);
   for (auto const& rows : partitions) {
     CHECK(rows.empty());
+  }
+}
+
+TEST_CASE("Direct hash gather matches cuDF buckets after mixed and dictionary key preparation",
+          "[operator][hash_partition][partition_memory]")
+{
+  auto& space = *get_shared_mem_space();
+  rmm::cuda_stream const stream;
+  auto const mr = space.get_default_allocator();
+  auto integer  = sirius::test::make_bulk_column(cudf::data_type{cudf::type_id::INT32},
+                                                std::vector<std::int32_t>{3, 3, 8, 3, 3, 9, 8, 9},
+                                                 {true, false, true, true, false, true, true, true},
+                                                stream,
+                                                mr);
+  auto strings = sirius::test::make_bulk_strings({"fox", "owl", "owl", "fox", "owl", "", "fox", ""},
+                                                 {true, true, true, true, false, true, true, true},
+                                                 stream,
+                                                 mr);
+  auto dictionary =
+    cudf::dictionary::encode(strings->view(), cudf::data_type{cudf::type_id::INT32}, stream, mr);
+  auto payload = sirius::test::make_bulk_column(cudf::data_type{cudf::type_id::INT32},
+                                                std::vector<std::int32_t>{0, 1, 2, 3, 4, 5, 6, 7},
+                                                {},
+                                                stream,
+                                                mr);
+  auto wide    = cudf::cast(integer->view(), cudf::data_type{cudf::type_id::INT64}, stream, mr);
+  constexpr int partitions = 5;
+  constexpr uint32_t seed  = 1729;
+  std::vector<cudf::size_type> const keys{0, 1};
+  auto [legacy, offsets] =
+    cudf::hash_partition(cudf::table_view({wide->view(), strings->view(), payload->view()}),
+                         keys,
+                         partitions,
+                         cudf::hash_id::HASH_MURMUR3,
+                         seed,
+                         stream,
+                         mr);
+  std::vector<cudf::size_type> ranges;
+  for (std::size_t i = 1; i < offsets.size(); ++i) {
+    ranges.push_back(offsets[i - 1]);
+    ranges.push_back(offsets[i]);
+  }
+  auto const expected = cudf::slice(legacy->get_column(2).view(), ranges, stream);
+
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(std::move(integer));
+  columns.push_back(std::move(dictionary));
+  columns.push_back(std::move(payload));
+  auto input =
+    sirius::make_data_batch(std::make_unique<cudf::table>(std::move(columns)), space, stream, {});
+  auto outputs = gpu_partition_impl::hash_partition(
+    input->to_read_only(),
+    keys,
+    {cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::EMPTY}},
+    partitions,
+    stream,
+    space,
+    {},
+    seed);
+  stream.synchronize();
+  REQUIRE(outputs.size() == expected.size());
+  for (std::size_t p = 0; p < outputs.size(); ++p) {
+    auto const output = sirius::get_cudf_table_view(*outputs[p]);
+    CHECK(output.column(0).type().id() == cudf::type_id::INT32);
+    CHECK(output.column(1).type().id() == cudf::type_id::STRING);
+    REQUIRE(output.num_rows() == expected[p].size());
+    if (output.num_rows() == 0) { continue; }
+    std::vector<std::vector<int64_t>> actual_rows;
+    std::vector<std::vector<int64_t>> expected_rows;
+    copy_data_to_host_by_rows(cudf::table_view({output.column(2)}), actual_rows);
+    copy_data_to_host_by_rows(cudf::table_view({expected[p]}), expected_rows);
+    CHECK(std::multiset(actual_rows.begin(), actual_rows.end()) ==
+          std::multiset(expected_rows.begin(), expected_rows.end()));
   }
 }
 

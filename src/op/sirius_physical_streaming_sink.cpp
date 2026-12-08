@@ -195,7 +195,7 @@ std::size_t sirius_physical_streaming_sink::no_history_peak_memory_estimate(
   // Broadcast holds the original plus one clone per extra destination, and each one stays
   // resident until its own repository drains — so the whole fan-out is live at once, not 2×.
   if (_spec.mode == partition_mode::broadcast) { return stats.bytes * _outputs.size(); }
-  // Hash holds hash_partition's reorder buffer alongside the slices it produces.
+  // Allow for the destination buffers, row routing, and cuDF gather workspace.
   return stats.bytes * 2;
 }
 
