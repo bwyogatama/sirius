@@ -307,6 +307,14 @@ hash_partition_routing make_hash_partition_routing_impl(
 
 }  // namespace
 
+std::size_t hash_partition_routing_memory_estimate(std::size_t rows, std::size_t partitions)
+{
+  // Row IDs and the reordered permutation coexist. Allow for additional row-index
+  // arrays during hashing or stable ordering and for device partition offsets.
+  return memory::saturating_add(memory::saturating_mul(rows, 4 * sizeof(cudf::size_type)),
+                                memory::saturating_mul(partitions, 2 * sizeof(cudf::size_type)));
+}
+
 std::size_t hash_partition_memory_estimate(std::size_t bytes,
                                            std::size_t rows,
                                            std::size_t partitions,
@@ -316,11 +324,7 @@ std::size_t hash_partition_memory_estimate(std::size_t bytes,
   if (rows == 0) { return byte_allowance; }
 
   auto const permutation = memory::saturating_mul(rows, sizeof(cudf::size_type));
-  // Row IDs and the reordered permutation are simultaneous. Leave room for additional
-  // row-index arrays during hashing or stable ordering, and for device partition offsets.
-  auto const routing =
-    memory::saturating_add(memory::saturating_mul(permutation, 4),
-                           memory::saturating_mul(partitions, 2 * sizeof(cudf::size_type)));
+  auto const routing     = hash_partition_routing_memory_estimate(rows, partitions);
   // Nonempty destinations allocate their data and validity separately. Empty ones have no
   // GPU buffers. Up to one alignment unit of padding per buffer is a conservative allowance.
   auto const padding =

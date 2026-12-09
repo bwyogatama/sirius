@@ -37,6 +37,10 @@ class telemetry_context;
 
 namespace op {
 
+/// Allow for the permutation and temporary row indices and offsets used to build it.
+[[nodiscard]] std::size_t hash_partition_routing_memory_estimate(std::size_t rows,
+                                                                 std::size_t partitions);
+
 /// Include the known row-routing and separately allocated destination buffers in a cold guess.
 [[nodiscard]] std::size_t hash_partition_memory_estimate(std::size_t bytes,
                                                          std::size_t rows,

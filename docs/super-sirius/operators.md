@@ -652,10 +652,14 @@ Complex join keys are materialized into columns before this description is const
   events for the checkpoint tables. It waits for the task stream to finish before saving the
   unconsumed source, routing permutation, and completed destination prefixes. The saved batches
   can spill in raw form and resume on the original GPU. Empty destinations need no checkpoint
-  batch. A resumed reservation accounts for aligned raw reload buffers and the peak of the
-  remaining gathers, with credit for previously released data on that attempt. The cold-start
-  estimate keeps the byte-based allowance and adds bounds for narrow-row routing and separately
-  aligned destination buffers. The task publishes the destinations after their tables are complete.
+  batch. For a fresh owned task with unordered routing and no key casts, the reservation uses
+  the larger of the estimated routing peak and the gather peak. The gather peak covers the
+  retained permutation, the largest column's destination buffers, the extra bytes earlier
+  columns can leave after freeing their source data, and temporary gather workspace. Before
+  routing, the estimate allows for alignment padding at every possible nonempty destination.
+  A retry uses the saved destination row counts and accounts for any reloaded batches separately.
+  Shared inputs and fresh tasks with stable routing or key casts use the general cold estimate
+  when there is no history. The task publishes destinations after their tables are complete.
 - **Allocation trace.** `hash_partition::key_preparation`, `hash_partition::routing`,
   `hash_partition::stable_routing`, `hash_partition::stable_offsets`,
   `hash_partition::payload_dictionary_decode`, and `hash_partition::gather_column` mark phases.

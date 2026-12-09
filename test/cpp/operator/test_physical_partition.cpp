@@ -33,6 +33,7 @@
 #include "partitioned_join_test_utils.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/gpu_pipeline_task.hpp"
+#include "pipeline/repository_wiring.hpp"
 #include "pipeline/sirius_pipeline.hpp"
 #include "pipeline/task_scheduler.hpp"
 #include "planner/late_mat_plan_pass.hpp"
@@ -280,6 +281,13 @@ TEST_CASE("Hash PARTITION resumes completed columns after spilling its routing a
   REQUIRE(input);
   CHECK(input->get_preferred_device_id() == space.get_device_id());
   CHECK(input->exclude_from_memory_history());
+  // Before routing, at most one destination per row is populated. Each small INT32
+  // destination column and the retained permutation need one aligned allocation.
+  auto const alignment      = rmm::CUDA_ALLOCATION_ALIGNMENT;
+  auto const initial_gather = (1 + row_count + (column_count - 1) * (row_count - 1)) * alignment;
+  CHECK(input->processing_peak_memory_estimate(&space) ==
+        std::max(initial_gather,
+                 sirius::op::hash_partition_routing_memory_estimate(row_count, destinations)));
 
   // Every populated destination's allocation is rounded separately. Many such narrow columns
   // fit after routing, then the destination buffers accumulate faster than the source frees.
@@ -471,12 +479,11 @@ TEST_CASE("Hash PARTITION resumes completed columns after spilling its routing a
     CHECK(observed->all_raw);
     auto const remaining       = column_count - observed->completed;
     auto const populated_count = static_cast<std::size_t>(populated);
-    auto const alignment       = rmm::CUDA_ALLOCATION_ALIGNMENT;
     // Each small INT32 column is one aligned allocation. Reload the suffix, routing
-    // column and prefixes first. At the processing peak, the last column has allocated
-    // every destination but its source has not yet been freed.
+    // column and prefixes first. The gather estimate adds a full destination column and
+    // the growth from the other remaining columns.
     auto const reload     = (remaining + 1 + populated_count * observed->completed) * alignment;
-    auto const processing = (remaining * (populated_count - 1) + 1) * alignment;
+    auto const processing = (populated_count + (remaining - 1) * (populated_count - 1)) * alignment;
     CHECK(observed->estimate.retry_reservation_floor == 0);
     CHECK(observed->estimate.exact_processing_estimate);
     CHECK(observed->estimate.bytes_to_materialize_input == reload);

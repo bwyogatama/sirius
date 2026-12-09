@@ -65,6 +65,7 @@ using cucascade::memory::memory_space;
 struct owned_partition_input {
   memory_space* space;
   std::size_t bytes;
+  cudf::size_type rows;
   std::vector<cudf::data_type> types;
   std::vector<bool> nullable;
 };
@@ -109,8 +110,11 @@ std::optional<owned_partition_input> inspect_owned_input(pipelineable_operator_d
 
   auto const table = gpu->get_table_view();
   if (table.num_rows() == 0 || table.num_columns() == 0) { return std::nullopt; }
-  owned_partition_input result{
-    .space = space, .bytes = gpu->get_size_in_bytes(), .types = {}, .nullable = {}};
+  owned_partition_input result{.space    = space,
+                               .bytes    = gpu->get_size_in_bytes(),
+                               .rows     = table.num_rows(),
+                               .types    = {},
+                               .nullable = {}};
   result.types.reserve(static_cast<std::size_t>(table.num_columns()));
   result.nullable.reserve(static_cast<std::size_t>(table.num_columns()));
   for (auto const& column : table) {
@@ -150,10 +154,21 @@ bool retryable_partition_failure(std::exception_ptr const& failure)
 // the completed prefix of each nonempty destination.
 class column_partition_input final : public pipelineable_operator_data {
  public:
-  column_partition_input(pipelineable_operator_data const& source, owned_partition_input layout)
+  column_partition_input(pipelineable_operator_data const& source,
+                         owned_partition_input layout,
+                         partition_spec const& spec,
+                         std::size_t num_partitions)
     : pipelineable_operator_data(source.get_data_batches(), source.get_position()),
-      _layout(std::move(layout))
+      _layout(std::move(layout)),
+      _num_partitions(num_partitions),
+      _simple_routing(!spec.preserve_input_order)
   {
+    for (std::size_t i = 0; _simple_routing && i < spec.key_cast_types.size(); ++i) {
+      auto const cast = spec.key_cast_types[i];
+      auto const key  = static_cast<std::size_t>(spec.key_columns[i]);
+      _simple_routing = cast.id() == cudf::type_id::EMPTY ||
+                        (key < _layout.types.size() && cast == _layout.types[key]);
+    }
     adopt_row_identity(source);
     set_preferred_device_id(_layout.space->get_device_id());
   }
@@ -184,6 +199,8 @@ class column_partition_input final : public pipelineable_operator_data {
 
  private:
   owned_partition_input _layout;
+  std::size_t _num_partitions;
+  bool _simple_routing;
   mutable std::size_t _next_column = 0;
   mutable std::vector<cudf::size_type> _offsets;
   bool _progressive = false;
@@ -192,38 +209,62 @@ class column_partition_input final : public pipelineable_operator_data {
 std::optional<std::size_t> column_partition_input::processing_peak_memory_estimate(
   memory_space const* target_space) const
 {
-  if (_next_column == 0 || (target_space != nullptr && target_space != _layout.space)) {
-    return std::nullopt;
-  }
+  if (target_space != nullptr && target_space != _layout.space) { return std::nullopt; }
 
-  // Fixed-width cuDF gathers operate on one childless column at a time. The data gather
-  // uses DeviceTransform without workspace. The nullable gather can additionally allocate
-  // a mask-pointer array, one device column view, and a valid-count array. Allow four
-  // aligned allocations for this metadata. The permutation and saved prefixes are already
-  // resident or counted under materialization.
+  auto const fresh = _next_column == 0;
+  // Keep the general cold estimate when key casts or stable ordering may need extra workspace.
+  if (fresh && !_simple_routing) { return std::nullopt; }
+
+  // Allocating one buffer in each nonempty destination adds at most one alignment unit
+  // per destination after the first. The 64-byte cuDF mask padding divides this alignment.
+  auto const padding = fresh
+                         ? memory::saturating_mul(
+                             std::min(_num_partitions, static_cast<std::size_t>(_layout.rows)) - 1,
+                             rmm::CUDA_ALLOCATION_ALIGNMENT)
+                         : 0;
+
+  // Fixed-width data gathers use DeviceTransform without workspace. Nullable gathers
+  // may also allocate a mask-pointer array, a device column view, and valid-row counts.
   constexpr auto gather_metadata_bytes = 4 * rmm::CUDA_ALLOCATION_ALIGNMENT;
-  std::size_t peak                     = 0;
-  std::size_t outputs                  = 0;
-  std::size_t released                 = 0;
+  std::size_t largest_output           = 0;
+  std::size_t growth                   = 0;
+  std::size_t scratch                  = 0;
   for (auto c = _next_column; c < _layout.types.size(); ++c) {
-    auto const type = _layout.types[c];
-    for (std::size_t p = 1; p < _offsets.size(); ++p) {
-      auto const rows = _offsets[p] - _offsets[p - 1];
-      if (rows == 0) { continue; }
-      outputs = memory::saturating_add(outputs, aligned_column_data(rows, type));
-      if (_layout.nullable[c]) {
-        outputs = memory::saturating_add(outputs, aligned_column_mask(rows));
+    auto const type        = _layout.types[c];
+    auto const nullable    = _layout.nullable[c];
+    auto const source_data = aligned_column_data(_layout.rows, type);
+    std::size_t output     = 0;
+    if (fresh) {
+      output = memory::saturating_add(source_data, padding);
+      if (nullable) {
+        output = memory::saturating_add(
+          output, memory::saturating_add(aligned_column_mask(_layout.rows), padding));
+      }
+    } else {
+      for (std::size_t p = 1; p < _offsets.size(); ++p) {
+        auto const rows = _offsets[p] - _offsets[p - 1];
+        if (rows == 0) { continue; }
+        output = memory::saturating_add(output, aligned_column_data(rows, type));
+        if (nullable) { output = memory::saturating_add(output, aligned_column_mask(rows)); }
       }
     }
-    auto const with_workspace =
-      memory::saturating_add(outputs, _layout.nullable[c] ? gather_metadata_bytes : 0);
-    if (with_workspace > released) { peak = std::max(peak, with_workspace - released); }
+    largest_output = std::max(largest_output, output);
+    if (nullable) { scratch = gather_metadata_bytes; }
 
-    // Raw HOST reload can drop an all-valid mask. Only credit the data allocation, which
-    // exists in every materialized source suffix for this column.
-    released = memory::saturating_add(released, aligned_column_data(_offsets.back(), type));
+    // Only earlier columns can leave extra output live during a gather. Credit source data
+    // alone because a raw HOST reload can drop an all-valid source mask.
+    if (c + 1 < _layout.types.size() && output > source_data) {
+      growth = memory::saturating_add(growth, output - source_data);
+    }
   }
-  return peak;
+  auto const gather =
+    memory::saturating_add(memory::saturating_add(largest_output, growth), scratch);
+  // The saved permutation and output prefixes are already resident or counted under reload.
+  if (!fresh) { return gather; }
+
+  auto const permutation = aligned_column_data(_layout.rows, cudf::data_type{cudf::type_id::INT32});
+  return std::max(hash_partition_routing_memory_estimate(_layout.rows, _num_partitions),
+                  memory::saturating_add(gather, permutation));
 }
 
 std::optional<input_materialization_estimate>
@@ -861,7 +902,8 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
   auto const& batches = dynamic_cast<pipelineable_operator_data const&>(*input);
   try {
     if (auto owned = inspect_owned_input(batches)) {
-      return std::make_unique<column_partition_input>(batches, std::move(*owned));
+      return std::make_unique<column_partition_input>(
+        batches, std::move(*owned), _spec, resolved->placement->num_partitions());
     }
   } catch (std::bad_alloc const&) {
     // Admission reads metadata only. Leave the original payload in place on host OOM.
