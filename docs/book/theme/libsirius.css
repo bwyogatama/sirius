@@ -47,7 +47,7 @@ code.language-text {
   white-space: pre;
 }
 
-/* Sirius icon and dark-theme wordmark follow the theme's text colour. */
+/* The Sirius dog follows the theme's text colour in dark themes. */
 .menu-title::before {
   content: "";
   display: inline-block;
@@ -60,21 +60,27 @@ code.language-text {
   mask: url("../images/sirius-icon.svg") center / contain no-repeat;
 }
 
-.sirius-wordmark {
-  width: 240px;
+.sirius-logo {
+  width: 120px;
   max-width: 100%;
-  aspect-ratio: 615 / 206;
+  aspect-ratio: 1404 / 1177;
   margin: 0 0 1.5em;
   background-color: var(--fg);
-  -webkit-mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
-  mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
+  -webkit-mask: url("../images/sirius-icon.svg") left center / contain no-repeat;
+  mask: url("../images/sirius-icon.svg") left center / contain no-repeat;
 }
 
 /* Keep the README's full-colour artwork in the light themes. */
-.light .sirius-wordmark,
-.rust .sirius-wordmark {
-  aspect-ratio: 610 / 194;
-  background: url("../images/sirius-wordmark-light.svg") left center / contain no-repeat;
+.light .menu-title::before,
+.rust .menu-title::before,
+.light .sirius-logo,
+.rust .sirius-logo {
+  background: url("../images/sirius-icon-light.svg") center / contain no-repeat;
   -webkit-mask: none;
   mask: none;
+}
+
+.light .sirius-logo,
+.rust .sirius-logo {
+  aspect-ratio: 1387 / 1103;
 }
