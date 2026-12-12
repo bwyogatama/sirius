@@ -47,7 +47,7 @@ code.language-text {
   white-space: pre;
 }
 
-/* Sirius icon and wordmark, drawn as masks so they take each theme's text colour. */
+/* Sirius icon and dark-theme wordmark follow the theme's text colour. */
 .menu-title::before {
   content: "";
   display: inline-block;
@@ -68,4 +68,13 @@ code.language-text {
   background-color: var(--fg);
   -webkit-mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
   mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
+}
+
+/* Keep the README's full-colour artwork in the light themes. */
+.light .sirius-wordmark,
+.rust .sirius-wordmark {
+  aspect-ratio: 610 / 194;
+  background: url("../images/sirius-wordmark-light.svg") left center / contain no-repeat;
+  -webkit-mask: none;
+  mask: none;
 }
