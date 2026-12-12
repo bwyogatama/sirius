@@ -70,7 +70,7 @@ code.language-text {
   mask: url("../images/sirius-wordmark.svg") left center / contain no-repeat;
 }
 
-/* Keep the README's full-colour artwork in the light themes. */
+/* Keep the README's light-theme dog icon. */
 .light .menu-title::before,
 .rust .menu-title::before {
   background: url("../images/sirius-icon-light.svg") center / contain no-repeat;
@@ -80,7 +80,7 @@ code.language-text {
 
 .light .sirius-logo,
 .rust .sirius-logo {
-  aspect-ratio: 610 / 194;
+  /* Match the dark wordmark's geometry, using the light logo's black fill. */
   background: url("../images/sirius-wordmark-light.svg") left center / contain no-repeat;
   -webkit-mask: none;
   mask: none;
