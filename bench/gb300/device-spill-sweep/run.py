@@ -163,9 +163,14 @@ def run_query(sf, cap, host_cap_gib, query, output, timeout, runtime_root,
     config.write_text(make_config(cap, host_cap_gib, trace_dir, monitor_period,
                                   spill_compression))
     benchmark_root = query_dir / "benchmark"
+    harness = runtime_root / "test/performance/performance_test.py"
+    if not harness.is_file():
+        harness = runtime_root / "test/tpch_performance/performance_test.py"
+    if not harness.is_file():
+        raise FileNotFoundError(f"TPC-H performance harness missing under {runtime_root}")
     command = [
         sys.executable,
-        str(runtime_root / "test/tpch_performance/performance_test.py"),
+        str(harness),
         "--input",
         str(runtime_root / f"test_datasets/tpch_parquet_sf{sf}"),
         "--scale-factor",
